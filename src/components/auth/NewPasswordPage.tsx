@@ -1,12 +1,13 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Lock, Eye, EyeOff, CheckCircle } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { useNavigate, Link } from 'react-router-dom';
+import { Lock, Eye, EyeOff, CheckCircle, AlertCircle } from 'lucide-react';
 import { AuthLayout } from './AuthLayout';
 import { Input } from '../webapp-ui/Input';
 import { Button } from '../webapp-ui/Button';
 import { PasswordStrength } from '../webapp-ui/PasswordStrength';
 import { validatePassword } from '../../utils/validation';
 import { NewPasswordForm } from '../../types/auth';
+import { supabase } from '../../lib/supabase';
 
 export const NewPasswordPage: React.FC = () => {
   const [form, setForm] = useState<NewPasswordForm>({
@@ -19,8 +20,20 @@ export const NewPasswordPage: React.FC = () => {
   const [passwordStrength, setPasswordStrength] = useState(validatePassword(''));
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   
   const navigate = useNavigate();
+
+  // Check if user has a valid recovery session
+  useEffect(() => {
+    const checkSession = async () => {
+      const { data: { session }, error } = await supabase.auth.getSession();
+      if (error || !session) {
+        setSessionError('Your password reset link has expired or is invalid. Please request a new one.');
+      }
+    };
+    checkSession();
+  }, []);
 
   const validate = (): boolean => {
     const newErrors: Record<string, string> = {};
@@ -47,16 +60,28 @@ export const NewPasswordPage: React.FC = () => {
 
     setLoading(true);
     
-    // Simulate API call
-    await new Promise(resolve => setTimeout(resolve, 1500));
-    
-    setLoading(false);
-    setSuccess(true);
-    
-    // Redirect after success
-    setTimeout(() => {
-      navigate('/auth/login');
-    }, 2000);
+    try {
+      // ✅ ACTUALLY UPDATE PASSWORD IN SUPABASE
+      const { error } = await supabase.auth.updateUser({
+        password: form.password
+      });
+
+      if (error) {
+        throw error;
+      }
+      
+      setSuccess(true);
+      
+      // Redirect after success
+      setTimeout(() => {
+        navigate('/auth/login');
+      }, 2000);
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Failed to update password';
+      setErrors({ password: errorMessage });
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleChange = (field: keyof NewPasswordForm) => (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -86,6 +111,42 @@ export const NewPasswordPage: React.FC = () => {
           <p className="text-glass-muted">
             Redirecting you to login page...
           </p>
+        </div>
+      </AuthLayout>
+    );
+  }
+
+  // Show error if session is missing
+  if (sessionError) {
+    return (
+      <AuthLayout
+        title="Session Expired"
+        subtitle="Your password reset link is no longer valid"
+      >
+        <div className="text-center space-y-6">
+          <div className="w-16 h-16 glass rounded-full flex items-center justify-center mx-auto">
+            <AlertCircle className="w-8 h-8 text-red-600" />
+          </div>
+          
+          <div className="space-y-2">
+            <p className="text-glass-muted">
+              {sessionError}
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            <Link to="/auth/reset">
+              <Button className="w-full">
+                Request New Password Reset
+              </Button>
+            </Link>
+            
+            <Link to="/auth/login">
+              <Button variant="outline" className="w-full">
+                Back to Login
+              </Button>
+            </Link>
+          </div>
         </div>
       </AuthLayout>
     );

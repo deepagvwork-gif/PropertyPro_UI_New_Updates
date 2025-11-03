@@ -1,14 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { 
-   
   LogOut, 
   HelpCircle, 
-  User, 
   Plus, 
   Search, 
   Filter, 
-  Download, 
+  Download,
   IndianRupee, 
   CheckCircle, 
   Clock, 
@@ -30,6 +28,10 @@ import { supabase } from '../../lib/supabase';
 import { formatDateDDMMYYYY } from '../../utils/timezoneUtils';
 import { calculateRentStatus, PropertyWithLease, Payment as RentPayment } from '../../utils/rentCalculations';
 import { PaymentService } from '../../services/paymentService';
+import { usePeriod } from '../../context/PeriodContext';
+import { useAccumulatedRentStatus } from '../../hooks/useAccumulatedRentStatus';
+import { usePropertiesRentLedger } from '../../hooks/usePropertiesRentLedger';
+import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
 
 interface Payment {
   id: string;
@@ -96,6 +98,30 @@ export const PaymentHistory: React.FC = () => {
   
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const { selectedPeriod } = usePeriod();
+  
+  // Get properties for accumulated rent calculation
+  const [properties, setProperties] = useState<any[]>([]);
+  const propertyIds = properties.map(p => p.id);
+  const { summary: rentSummary } = useAccumulatedRentStatus(properties, propertyIds);
+  
+  // Use ledger data for accurate totals
+  const { propertiesStatus: ledgerStatuses } = usePropertiesRentLedger(user?.id, selectedPeriod);
+  
+  // Aggregate ledger totals
+  const ledgerTotals = React.useMemo(() => {
+    let totalOverdue = 0;
+    let totalPending = 0;
+    let totalBalance = 0;
+    
+    ledgerStatuses.forEach(status => {
+      totalOverdue += status.overdueAmount;
+      totalPending += status.pendingAmount;
+      totalBalance += status.totalBalance;
+    });
+    
+    return { totalOverdue, totalPending, totalBalance };
+  }, [ledgerStatuses]);
 
   const handleLogout = async () => {
     await logout();
@@ -397,6 +423,7 @@ export const PaymentHistory: React.FC = () => {
                   { name: 'Properties', path: '/properties' },
                   { name: 'Payments', path: '/payments' },
                   { name: 'Documents', path: '/documents' },
+                  { name: 'Reports', path: '/reports' },
                   { name: 'Gallery', path: '/gallery' },
                   { name: 'Settings', path: '/settings' }
                 ].map((item) => (
@@ -437,6 +464,11 @@ export const PaymentHistory: React.FC = () => {
               </div>
             </div>
           </div>
+          
+          {/* Second Row: Compact Period Selector */}
+          <div className="border-t border-white border-opacity-10 py-3">
+            <CompactPeriodSelector />
+          </div>
         </div>
       </header>
 
@@ -473,8 +505,8 @@ export const PaymentHistory: React.FC = () => {
               <TrendingUp size={16} className="text-green-700" />
             </div>
             <h3 className="text-sm font-medium text-glass-muted mb-1">Total Collected</h3>
-            <p className="text-2xl font-bold text-glass">₹{summary.totalCollected.toLocaleString()}</p>
-            <p className="text-sm text-green-700 mt-2">This month</p>
+            <p className="text-2xl font-bold text-glass">₹{(rentSummary?.totalCollected || summary.totalCollected).toLocaleString()}</p>
+            <p className="text-sm text-green-700 mt-2">All time</p>
           </div>
 
           <div className="glass-card rounded-xl p-6 glow">
@@ -484,8 +516,10 @@ export const PaymentHistory: React.FC = () => {
               </div>
             </div>
             <h3 className="text-sm font-medium text-glass-muted mb-1">Pending</h3>
-            <p className="text-2xl font-bold text-orange-600">₹{summary.totalPending.toLocaleString()}</p>
-            <p className="text-sm text-orange-600 mt-2">Awaiting</p>
+            <div className="space-y-1">
+              <p className="text-2xl font-bold text-orange-600">₹{ledgerTotals.totalPending.toLocaleString()}</p>
+              <p className="text-xs text-orange-600">Due</p>
+            </div>
           </div>
 
           <div className="glass-card rounded-xl p-6 glow">
@@ -496,8 +530,10 @@ export const PaymentHistory: React.FC = () => {
               <TrendingDown size={16} className="text-red-600" />
             </div>
             <h3 className="text-sm font-medium text-glass-muted mb-1">Overdue</h3>
-            <p className="text-2xl font-bold text-red-600">₹{summary.totalOverdue.toLocaleString()}</p>
-            <p className="text-sm text-red-600 mt-2">Past due</p>
+            <div className="space-y-1">
+              <p className="text-2xl font-bold text-red-600">₹{ledgerTotals.totalOverdue.toLocaleString()}</p>
+              <p className="text-xs text-red-600">Past due</p>
+            </div>
           </div>
 
           <div className="glass-card rounded-xl p-6 glow">

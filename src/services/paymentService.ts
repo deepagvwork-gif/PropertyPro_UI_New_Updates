@@ -11,6 +11,7 @@ export interface Payment {
   payment_type: string;
   payment_type_details: string;
   status: 'completed' | 'pending' | 'failed';
+  payment_period?: string | null;
   original_payment_id?: string;
   created_at: string;
   updated_at: string;
@@ -39,6 +40,7 @@ export interface FilteredPayment {
   payment_type: string;
   payment_type_details: string;
   status: 'completed' | 'pending' | 'failed';
+  payment_period?: string | null;
   original_payment_id?: string;
   created_at: string;
   updated_at: string;
@@ -53,6 +55,20 @@ export interface FilteredPayment {
     tenants?: {
       name: string;
     };
+  };
+}
+
+export interface Lease {
+  id: string;
+  property_id: string;
+  monthly_rent: number;
+  start_date: string;
+  end_date?: string | null;
+  is_active: boolean;
+  tenants?: {
+    name: string;
+    email?: string;
+    phone?: string;
   };
 }
 
@@ -75,7 +91,80 @@ export class PaymentService {
   }
 
   /**
+   * Fetch ALL leases (including historical) for a property
+   */
+  static async getAllLeasesForProperty(propertyId: string): Promise<Lease[]> {
+    try {
+      const { data: leasesData, error } = await supabase
+        .from('leases')
+        .select(`
+          id,
+          property_id,
+          monthly_rent,
+          start_date,
+          end_date,
+          is_active,
+          tenants(
+            name,
+            email,
+            phone
+          )
+        `)
+        .eq('property_id', propertyId)
+        .order('start_date', { ascending: true });
+
+      if (error) {
+        console.warn('Error fetching leases for property:', error);
+        return [];
+      }
+
+      return leasesData || [];
+    } catch (error) {
+      console.error('Error in getAllLeasesForProperty:', error);
+      return [];
+    }
+  }
+
+  /**
+   * Fetch ALL leases (including historical) for multiple properties
+   */
+  static async getAllLeasesForProperties(propertyIds: string[]): Promise<Lease[]> {
+    try {
+      if (propertyIds.length === 0) return [];
+
+      const { data: leasesData, error } = await supabase
+        .from('leases')
+        .select(`
+          id,
+          property_id,
+          monthly_rent,
+          start_date,
+          end_date,
+          is_active,
+          tenants(
+            name,
+            email,
+            phone
+          )
+        `)
+        .in('property_id', propertyIds)
+        .order('start_date', { ascending: true });
+
+      if (error) {
+        console.warn('Error fetching leases for properties:', error);
+        return [];
+      }
+
+      return leasesData || [];
+    } catch (error) {
+      console.error('Error in getAllLeasesForProperties:', error);
+      return [];
+    }
+  }
+
+  /**
    * Fetch payments for a specific property with filtering applied
+   * Now includes historical leases, not just active ones
    */
   static async getPaymentsForProperty(propertyId: string): Promise<FilteredPayment[]> {
     try {
@@ -90,7 +179,6 @@ export class PaymentService {
           )
         `)
         .eq('leases.property_id', propertyId)
-        .eq('leases.is_active', true)
         .order('payment_date', { ascending: false });
 
       if (error) {
@@ -107,6 +195,7 @@ export class PaymentService {
 
   /**
    * Fetch payments for multiple properties with filtering applied
+   * Now includes historical leases, not just active ones
    */
   static async getPaymentsForProperties(propertyIds: string[]): Promise<FilteredPayment[]> {
     try {
@@ -130,7 +219,6 @@ export class PaymentService {
           )
         `)
         .in('leases.property_id', propertyIds)
-        .eq('leases.is_active', true)
         .order('created_at', { ascending: false });
 
       if (error) {

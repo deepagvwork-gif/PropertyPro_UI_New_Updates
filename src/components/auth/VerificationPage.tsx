@@ -4,15 +4,18 @@ import { Mail, CheckCircle, Clock } from 'lucide-react';
 import { AuthLayout } from './AuthLayout';
 import { Button } from '../webapp-ui/Button';
 import { maskEmail } from '../../utils/validation';
+import { supabase } from '../../lib/supabase';
 
 export const VerificationPage: React.FC = () => {
   const [resendCooldown, setResendCooldown] = useState(0);
   const [resending, setResending] = useState(false);
   const [verified, setVerified] = useState(false);
+  const [resendSuccess, setResendSuccess] = useState(false);
+  const [resendError, setResendError] = useState<string | null>(null);
   
   const location = useLocation();
   const navigate = useNavigate();
-  const email = location.state?.email || 'user@example.com';
+  const email = location.state?.email || '';
 
   useEffect(() => {
     if (resendCooldown > 0) {
@@ -22,13 +25,37 @@ export const VerificationPage: React.FC = () => {
   }, [resendCooldown]);
 
   const handleResend = async () => {
+    if (!email) {
+      setResendError('Email address not found. Please try signing up again.');
+      return;
+    }
+
     setResending(true);
+    setResendError(null);
+    setResendSuccess(false);
     
-    // Simulate API call
-    await new Promise(resolve => setTimeout(resolve, 1500));
-    
-    setResending(false);
-    setResendCooldown(60);
+    try {
+      // ✅ ACTUALLY RESEND VERIFICATION EMAIL VIA SUPABASE
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: email,
+        options: {
+          emailRedirectTo: `${window.location.origin}/#/auth/callback`
+        }
+      });
+
+      if (error) {
+        throw error;
+      }
+
+      setResendSuccess(true);
+      setResendCooldown(60); // 60 second cooldown
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Failed to resend email';
+      setResendError(errorMessage);
+    } finally {
+      setResending(false);
+    }
   };
 
   const handleVerifyDemo = () => {
@@ -82,13 +109,30 @@ export const VerificationPage: React.FC = () => {
             If you don't see the email, check your spam folder.
           </p>
           
+          {/* Success/Error Messages */}
+          {resendSuccess && (
+            <div className="p-3 rounded-lg bg-green-50 border border-green-200">
+              <p className="text-sm text-green-800">
+                ✅ Verification email sent successfully! Check your inbox.
+              </p>
+            </div>
+          )}
+          
+          {resendError && (
+            <div className="p-3 rounded-lg glass-error">
+              <p className="text-sm text-red-600">
+                {resendError}
+              </p>
+            </div>
+          )}
+          
           <div className="space-y-3">
             <Button
               onClick={handleResend}
               variant="outline"
               className="w-full"
               loading={resending}
-              disabled={resendCooldown > 0}
+              disabled={resendCooldown > 0 || !email}
             >
               {resendCooldown > 0 ? (
                 <div className="flex items-center gap-2">
@@ -96,16 +140,8 @@ export const VerificationPage: React.FC = () => {
                   Resend in {resendCooldown}s
                 </div>
               ) : (
-                'Resend Email'
+                'Resend Verification Email'
               )}
-            </Button>
-            
-            <Button
-              onClick={handleVerifyDemo}
-              variant="primary"
-              className="w-full"
-            >
-              Simulate Verification (Demo)
             </Button>
           </div>
         </div>

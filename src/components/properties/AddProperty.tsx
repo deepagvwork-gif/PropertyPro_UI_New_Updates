@@ -41,6 +41,8 @@ import {
   validateImageFile, 
   formatFileSize 
 } from '../../utils/propertyImages';
+import { HistoricalPaymentsWizard } from './HistoricalPaymentsWizard';
+import { generateLedgerEntriesForLease, allocatePaymentToLedger } from '../../utils/rentLedger';
 
 interface PropertyForm {
   // Basic Details
@@ -105,6 +107,10 @@ export const AddProperty: React.FC = () => {
     suggestedPlan?: string;
     reason: string;
   } | null>(null);
+  const [historicalPayments, setHistoricalPayments] = useState<Array<{ period: string; amount: number }>>([]);
+  const [createdLeaseId, setCreatedLeaseId] = useState<string | null>(null);
+  const [showHistoricalPaymentPrompt, setShowHistoricalPaymentPrompt] = useState(false);
+  const [showHistoricalPaymentWizard, setShowHistoricalPaymentWizard] = useState(false);
   
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -171,6 +177,11 @@ export const AddProperty: React.FC = () => {
   };
 
   const handleSubmit = async () => {
+    if (!validateStep(3)) return;
+    await createPropertyAndLease();
+  };
+
+  const createPropertyAndLease = async () => {
     // Check property limits before proceeding
     if (user?.id) {
       const limitCheck = await checkPropertyLimit(user.id);
@@ -365,14 +376,105 @@ export const AddProperty: React.FC = () => {
         }
         console.log('Lease insert success:', lease);
         console.log('Lease creation debug - stored timestamp:', currentTime);
+        
+        // Generate ledger entries for the new lease
+        try {
+          console.log('Generating ledger entries...', {
+            leaseId,
+            propertyId,
+            tenantId,
+            ownerId: user?.id,
+            leaseStart: form.leaseStart,
+            leaseEnd: form.leaseEnd,
+            rent: form.rent
+          });
+          
+          await generateLedgerEntriesForLease(
+            leaseId,
+            propertyId,
+            tenantId,
+            user?.id || '',
+            new Date(form.leaseStart),
+            form.leaseEnd ? new Date(form.leaseEnd) : null,
+            form.rent
+          );
+          console.log('✅ Ledger entries generated successfully');
+        } catch (ledgerError: any) {
+          console.error('❌ Failed to generate ledger entries:', ledgerError);
+          console.error('Error details:', ledgerError.message, ledgerError.details, ledgerError.hint);
+          // Non-fatal error - continue with property creation
+        }
+        
+        // Store lease ID for historical payments wizard
+        setCreatedLeaseId(leaseId);
       }
 
       setLoading(false);
-      navigate('/properties');
+      
+      // Show historical payment prompt if property has a lease
+      if (form.tenantName.trim()) {
+        setShowHistoricalPaymentPrompt(true);
+      } else {
+        // Vacant property - navigate immediately
+        navigate('/properties');
+      }
     } catch (err: any) {
       console.error('Property creation failed:', err);
       setErrors({ submit: err.message || 'Failed to create property' });
       setLoading(false);
+    }
+  };
+  
+  const handleSubmitHistoricalPayments = async (payments: Array<{ period: string; amount: number }>) => {
+    if (!createdLeaseId || payments.length === 0) {
+      // No payments to record, just navigate
+      navigate('/properties');
+      return;
+    }
+    
+    setLoading(true);
+    try {
+      // Insert all historical payments with 'migrated' method and allocate to ledger
+      for (const p of payments) {
+        const paymentPeriod = new Date(`${p.period}-01`);
+        
+        const { data: payment, error: paymentError } = await supabase
+          .from('payments')
+          .insert({
+            lease_id: createdLeaseId,
+            payment_amount: Number(p.amount), // Ensure it's a number
+            payment_date: getCurrentUTC(), // Today's date
+            payment_method: 'migrated',
+            payment_type: 'Rent',
+            payment_period: `${p.period}-01`, // Convert YYYY-MM to YYYY-MM-01
+            status: 'completed',
+            notes: 'Historical payment recorded during property onboarding'
+          })
+          .select()
+          .single();
+        
+        if (paymentError) {
+          console.error('Failed to insert historical payment:', paymentError);
+          throw paymentError;
+        }
+        
+        // Allocate payment to ledger
+        await allocatePaymentToLedger(
+          payment.id,
+          createdLeaseId,
+          Number(p.amount),
+          new Date(),
+          paymentPeriod
+        );
+      }
+      
+      setLoading(false);
+      navigate('/properties');
+    } catch (err: any) {
+      console.error('Error submitting historical payments:', err);
+      alert('Property created but failed to record historical payments: ' + err.message);
+      setLoading(false);
+      navigate('/properties');
     }
   };
 
@@ -586,6 +688,7 @@ export const AddProperty: React.FC = () => {
                   { name: 'Properties', path: '/properties' },
                   { name: 'Payments', path: '/payments' },
                   { name: 'Documents', path: '/documents' },
+                  { name: 'Reports', path: '/reports' },
                   { name: 'Gallery', path: '/gallery' },
                   { name: 'Settings', path: '/settings' }
                 ].map((item) => (
@@ -1131,7 +1234,7 @@ export const AddProperty: React.FC = () => {
             <Button
               variant="outline"
               onClick={handlePrevious}
-              disabled={currentStep === 1}
+              disabled={currentStep === 1 || loading}
               className="flex items-center gap-2"
             >
               <ArrowLeft size={16} />
@@ -1141,6 +1244,7 @@ export const AddProperty: React.FC = () => {
             {currentStep < 3 ? (
               <Button
                 onClick={handleNext}
+                disabled={loading}
                 className="flex items-center gap-2"
               >
                 Next
@@ -1150,9 +1254,11 @@ export const AddProperty: React.FC = () => {
               <Button
                 onClick={handleSubmit}
                 loading={loading}
+                disabled={loading}
                 className="flex items-center gap-2"
               >
                 Add Property
+                <Check size={16} />
               </Button>
             )}
           </div>
@@ -1176,6 +1282,81 @@ export const AddProperty: React.FC = () => {
             handleSubmit();
           }}
         />
+      )}
+
+      {/* Historical Payment Prompt Modal */}
+      {showHistoricalPaymentPrompt && !showHistoricalPaymentWizard && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+          <div className="glass-card rounded-2xl p-8 max-w-md w-full space-y-6 animate-scale-in">
+            <div className="text-center">
+              <div className="w-16 h-16 glass rounded-full flex items-center justify-center mx-auto mb-4">
+                <Check className="w-8 h-8 text-green-700" />
+              </div>
+              <h2 className="text-2xl font-bold text-glass mb-2">Property Created Successfully!</h2>
+              <p className="text-glass-muted">
+                Your property has been added to your portfolio.
+              </p>
+            </div>
+
+            <div className="glass rounded-lg p-4 border-l-4 border-blue-500">
+              <div className="flex items-start gap-3">
+                <Calendar className="w-5 h-5 text-blue-600 mt-0.5 flex-shrink-0" />
+                <div className="text-sm">
+                  <p className="font-medium text-glass mb-1">Record Historical Payments?</p>
+                  <p className="text-glass-muted">
+                    Would you like to mark past rent payments that were already received before adding this property to the system?
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex gap-3">
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setShowHistoricalPaymentPrompt(false);
+                  navigate('/properties');
+                }}
+                className="flex-1"
+              >
+                Skip for Now
+              </Button>
+              <Button
+                onClick={() => {
+                  setShowHistoricalPaymentPrompt(false);
+                  setShowHistoricalPaymentWizard(true);
+                }}
+                className="flex-1"
+              >
+                Yes, Add Payments
+              </Button>
+            </div>
+
+            <p className="text-xs text-glass-muted text-center">
+              You can always add historical payments later from the property details page.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Historical Payment Wizard Modal */}
+      {showHistoricalPaymentWizard && createdLeaseId && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4 overflow-y-auto">
+          <div className="glass-card rounded-2xl p-8 max-w-4xl w-full my-8">
+            <HistoricalPaymentsWizard
+              leaseStartDate={form.leaseStart}
+              leaseEndDate={form.leaseEnd}
+              monthlyRent={form.rent}
+              onComplete={(payments) => {
+                handleSubmitHistoricalPayments(payments);
+              }}
+              onSkip={() => {
+                setShowHistoricalPaymentWizard(false);
+                navigate('/properties');
+              }}
+            />
+          </div>
+        </div>
       )}
     </div>
   );

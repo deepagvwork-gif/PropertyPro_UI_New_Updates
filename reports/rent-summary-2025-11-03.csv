@@ -1,0 +1,9 @@
+Property,Address,Monthly Rent,Tenant,Status
+"test","tes",300,"33","occupied"
+"terds","t",1200,"3e","occupied"
+
+Total Rent Due,0
+Total Rent Paid,0
+Total Pending,0
+Total Overdue,0
+Total Balance,0

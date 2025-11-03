@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { User, Mail, Phone, Building, Lock, Eye, EyeOff } from 'lucide-react';
+import { User, Mail, Phone, Building, Lock, Eye, EyeOff, ArrowLeft } from 'lucide-react';
 import { AuthLayout } from './AuthLayout';
 import { Input } from '../webapp-ui/Input';
 import { Button } from '../webapp-ui/Button';
@@ -142,6 +142,15 @@ export const SignupPage: React.FC = () => {
       title="Create Account"
       subtitle="Join PropertyPro to manage your properties"
     >
+      {/* Back to Landing Page Button */}
+      <Link
+        to="/"
+        className="inline-flex items-center gap-2 text-sm text-glass-muted hover:text-green-800 transition-colors mb-4 group"
+      >
+        <ArrowLeft size={16} className="group-hover:-translate-x-1 transition-transform" />
+        <span>Back to Home</span>
+      </Link>
+
       <form onSubmit={handleSubmit} className="space-y-6">
         {error && (
           <div className="p-3 rounded-lg glass-error text-sm">

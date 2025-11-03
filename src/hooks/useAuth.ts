@@ -146,6 +146,7 @@ export const useAuth = () => {
         email: data.email,
         password: data.password,
         options: {
+          emailRedirectTo: `${window.location.origin}/#/auth/callback`,
           data: {
             full_name: data.name,
             phone: data.phone,
@@ -179,7 +180,7 @@ export const useAuth = () => {
 
     try {
       const { error: resetError } = await supabase.auth.resetPasswordForEmail(email, {
-        redirectTo: `${window.location.origin}/auth/new-password`
+        redirectTo: `${window.location.origin}/#/auth/callback`
       });
 
       if (resetError) {
