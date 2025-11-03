@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Search, Grid3x3 as Grid3X3, List, Plus, MapPin, User, Mail, LogOut, HelpCircle, SlidersHorizontal, ArrowUpDown, Trash2, AlertCircle, X } from 'lucide-react';
+import { Search, Grid3x3 as Grid3X3, List, Plus, MapPin, User, Mail, LogOut, HelpCircle, SlidersHorizontal, ArrowUpDown, Trash2, AlertCircle, X, CheckSquare, Square, IndianRupee } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { Input } from '../webapp-ui/Input';
 import { Logo } from '../ui/Logo';
@@ -14,6 +14,11 @@ import { ImageWithFallback } from '../ui/ImageWithFallback';
 import { NotificationBell } from '../ui/NotificationBell';
 import { PaymentService } from '../../services/paymentService';
 import { MessageComposer } from '../ui/MessageComposer';
+import { usePeriod } from '../../context/PeriodContext';
+import { useHistoricalLeases } from '../../context/HistoricalLeasesContext';
+import { useAccumulatedRentStatus } from '../../hooks/useAccumulatedRentStatus';
+import { usePropertiesRentLedger } from '../../hooks/usePropertiesRentLedger';
+import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
 
 interface Property {
   id: string;
@@ -32,6 +37,10 @@ interface Property {
   bedrooms?: number;
   area: number;
   dueAmount?: number;
+  accumulatedDue?: number;
+  monthlyDue?: number;
+  overdueAmount?: number;
+  pendingAmount?: number;
 }
 
 interface SupabaseProperty {
@@ -84,9 +93,90 @@ export const PropertiesList: React.FC = () => {
   const [selectedProperty, setSelectedProperty] = useState<Property | null>(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [propertyToDelete, setPropertyToDelete] = useState<Property | null>(null);
+  const [showDeleted, setShowDeleted] = useState(false);
   
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const { selectedPeriod } = usePeriod();
+  const { showHistoricalLeases } = useHistoricalLeases();
+  
+  // Helper: Find relevant lease for a given period
+  const getRelevantLease = (leases: any[], period: { year: number; month: number }, includeHistorical: boolean) => {
+    if (!leases || leases.length === 0) return null;
+    
+    if (includeHistorical) {
+      // For historical view: find lease that was active during the selected period
+      const periodStart = new Date(period.year, period.month, 1);
+      const periodEnd = new Date(period.year, period.month + 1, 0, 23, 59, 59);
+      
+      return leases.find(l => {
+        const leaseStart = new Date(l.start_date);
+        const leaseEnd = l.end_date ? new Date(l.end_date) : new Date(2099, 11, 31);
+        
+        // Lease overlaps with period if:
+        // lease start <= period end AND lease end >= period start
+        return leaseStart <= periodEnd && leaseEnd >= periodStart;
+      });
+    } else {
+      // For current view: find lease that is active NOW (current date)
+      const now = new Date();
+      
+      return leases.find(l => {
+        const leaseStart = new Date(l.start_date);
+        const leaseEnd = l.end_date ? new Date(l.end_date) : new Date(2099, 11, 31);
+        
+        return leaseStart <= now && leaseEnd >= now;
+      });
+    }
+  };
+  
+  // Prepare data for accumulated rent hook
+  const propertiesForRent = supabaseProperties
+    .filter(p => p.leases && p.leases.length > 0)
+    .map(p => {
+      const relevantLease = getRelevantLease(p.leases!, selectedPeriod, showHistoricalLeases);
+      if (!relevantLease) return null;
+      return {
+        id: p.id,
+        name: p.name,
+        address: p.address,
+        lease_id: relevantLease.id,
+        monthly_rent: relevantLease.monthly_rent,
+        start_date: relevantLease.start_date,
+        end_date: relevantLease.end_date,
+        is_active: relevantLease.is_active
+      };
+    })
+    .filter(Boolean) as Array<{
+      id: string;
+      name: string;
+      address: string;
+      lease_id: string;
+      monthly_rent: number;
+      start_date: string;
+      end_date?: string | null;
+      is_active: boolean;
+    }>;
+  
+  const propertyIds = supabaseProperties.map(p => p.id);
+  
+  // Use accumulated rent status hook as fallback
+  const { getPropertyStatus, loading: rentLoading } = useAccumulatedRentStatus(
+    propertiesForRent,
+    propertyIds
+  );
+  
+  // Use rent ledger hook for accurate status
+  const { propertiesStatus: ledgerStatuses, loading: ledgerLoading } = usePropertiesRentLedger(user?.id, selectedPeriod);
+  
+  // Create a map for quick ledger status lookup
+  const ledgerStatusMap = useMemo(() => {
+    const map = new Map();
+    ledgerStatuses.forEach(status => {
+      map.set(status.propertyId, status);
+    });
+    return map;
+  }, [ledgerStatuses]);
 
   // Fetch properties from Supabase
   useEffect(() => {
@@ -157,44 +247,72 @@ export const PropertiesList: React.FC = () => {
     fetchProperties();
   }, [user?.id]);
 
+  // Memoize property statuses to prevent infinite loop
+  const propertyStatuses = useMemo(() => {
+    const statusMap = new Map();
+    supabaseProperties.forEach(prop => {
+      const relevantLease = getRelevantLease(prop.leases || [], selectedPeriod, showHistoricalLeases);
+      if (relevantLease && prop.status === 'occupied') {
+        // Prefer ledger status over accumulated status
+        const ledgerStatus = ledgerStatusMap.get(prop.id);
+        const accumulatedStatus = getPropertyStatus(prop.id);
+        
+        if (ledgerStatus) {
+          // Convert ledger status to the format expected by the UI
+          statusMap.set(prop.id, {
+            status: ledgerStatus.overdueAmount > 0 ? 'overdue' : 
+                   (ledgerStatus.pendingAmount > 0 || ledgerStatus.totalBalance > 0) ? 'pending' : 'paid',
+            accumulatedAmount: ledgerStatus.totalBalance,
+            currentMonthAmount: ledgerStatus.totalBalance, // Use total balance as current month amount for now
+            overdueAmount: ledgerStatus.overdueAmount,
+            pendingAmount: ledgerStatus.pendingAmount
+          });
+        } else if (accumulatedStatus) {
+          statusMap.set(prop.id, accumulatedStatus);
+        }
+      }
+    });
+    return statusMap;
+  }, [supabaseProperties, getPropertyStatus, ledgerStatusMap, selectedPeriod, showHistoricalLeases]);
+
   // Convert Supabase data to UI format
   useEffect(() => {
     if (supabaseProperties.length > 0) {
       const convertedProperties: Property[] = supabaseProperties.map(prop => {
-        // Get active lease and tenant data
-        const activeLease = prop.leases && prop.leases.length > 0 ? 
-          prop.leases.find(lease => lease.is_active) || prop.leases[0] : null;
-        const tenant = activeLease?.tenants || null;
+        // Get relevant lease based on period and historical toggle
+        const relevantLease = getRelevantLease(prop.leases || [], selectedPeriod, showHistoricalLeases);
+        const tenant = relevantLease?.tenants || null;
         
         
-        // Calculate rent status using new system - only for occupied properties
+        // Calculate rent status using accumulated rent system - only for occupied properties
         let paymentStatus: 'paid' | 'pending' | 'overdue' | null = null;
         let dueAmount = 0;
-        if (activeLease && prop.status === 'occupied') {
-          const propertyWithLease: PropertyWithLease = {
-            id: prop.id,
-            lease_id: (activeLease as any).id,
-            monthly_rent: activeLease.monthly_rent,
-            start_date: activeLease.start_date,
-            is_active: activeLease.is_active
-          };
-          
-          const rentStatus = calculateRentStatus(propertyWithLease, payments);
-          paymentStatus = rentStatus.status;
-          dueAmount = rentStatus.amount;
-          
+        let accumulatedDue = 0;
+        let monthlyDue = 0;
+        let overdueAmount = 0;
+        let pendingAmount = 0;
+        if (relevantLease && prop.status === 'occupied') {
+          const rentStatus = propertyStatuses.get(prop.id);
+          if (rentStatus) {
+            paymentStatus = rentStatus.status;
+            dueAmount = rentStatus.currentMonthAmount;
+            accumulatedDue = rentStatus.accumulatedAmount;
+            monthlyDue = rentStatus.currentMonthAmount;
+            overdueAmount = rentStatus.overdueAmount || 0;
+            pendingAmount = rentStatus.pendingAmount || 0;
+          }
         }
         
         // Calculate lease status
-        const leaseStatus = activeLease?.end_date ? 
-          calculateLeaseStatus(activeLease.end_date) : 
+        const leaseStatus = relevantLease?.end_date ? 
+          calculateLeaseStatus(relevantLease.end_date) : 
           { status: 'active', message: 'No Lease', daysRemaining: 0, priority: 1 };
         
         return {
           id: prop.id,
           name: prop.name || 'Unnamed Property',
           address: prop.address || 'Address not available',
-          rent: activeLease?.monthly_rent || 0,
+          rent: relevantLease?.monthly_rent || 0,
           tenant: tenant?.name || 'Vacant',
           tenantPhone: tenant?.phone || '',
           tenantEmail: tenant?.email || '',
@@ -205,16 +323,20 @@ export const PropertiesList: React.FC = () => {
             prop.property_images.find((img: any) => img.is_primary)?.image_url || 
             prop.property_images[0]?.image_url || 
             '/placeholder-property.jpg' : '/placeholder-property.jpg',
-          dueDate: activeLease?.end_date || 'No lease',
+          dueDate: relevantLease?.end_date || 'No lease',
           propertyType: (prop.property_type as 'apartment' | 'co-working-space' | 'duplex' | 'independent-house' | 'office' | 'penthouse' | 'retail-space' | 'serviced-apartment' | 'shop' | 'studio-apartment' | 'villa') || 'apartment',
           bedrooms: prop.bedrooms || 1,
           area: prop.area || 0,
-          dueAmount
+          dueAmount,
+          accumulatedDue,
+          monthlyDue,
+          overdueAmount,
+          pendingAmount
         };
       });
       setProperties(convertedProperties);
     }
-  }, [supabaseProperties, payments]);
+  }, [supabaseProperties, propertyStatuses, selectedPeriod, showHistoricalLeases]);
 
   // Delete property function (soft-end active leases and mark property inactive)
   const deleteProperty = async (id: string) => {
@@ -408,10 +530,19 @@ export const PropertiesList: React.FC = () => {
               </span>
             )}
           </div>
-          {property.paymentStatus && (property.paymentStatus === 'pending' || property.paymentStatus === 'overdue') && property.dueAmount && property.dueAmount > 0 && (
-            <span className={`px-2 py-1 rounded-full text-xs font-medium ${getPaymentStatusColor(property.paymentStatus)}`}>
-              ₹{property.dueAmount.toLocaleString()}
-            </span>
+          {property.paymentStatus && (property.paymentStatus === 'pending' || property.paymentStatus === 'overdue') && (
+            <div className="flex flex-wrap gap-2 mt-2">
+              {property.overdueAmount > 0 && (
+                <span className="px-2 py-1 rounded-full text-xs font-medium text-red-600 bg-red-100">
+                  ₹{property.overdueAmount.toLocaleString()} overdue
+                </span>
+              )}
+              {property.pendingAmount > 0 && (
+                <span className="px-2 py-1 rounded-full text-xs font-medium text-orange-600 bg-orange-100">
+                  ₹{property.pendingAmount.toLocaleString()} pending
+                </span>
+              )}
+            </div>
           )}
           {property.leaseStatus && property.leaseStatus.status !== 'active' && (
             <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(property.leaseStatus.status)}`}>
@@ -517,10 +648,27 @@ export const PropertiesList: React.FC = () => {
                   </span>
                 )}
               </div>
-              {property.paymentStatus && (property.paymentStatus === 'pending' || property.paymentStatus === 'overdue') && property.dueAmount && property.dueAmount > 0 && (
-                <span className={`px-2 py-1 rounded-full text-xs font-medium ${getPaymentStatusColor(property.paymentStatus)}`}>
-                  ₹{property.dueAmount.toLocaleString()}
-                </span>
+              {property.paymentStatus && (property.paymentStatus === 'pending' || property.paymentStatus === 'overdue') && (
+                <div className="flex flex-col gap-1 bg-white bg-opacity-90 rounded-lg p-2">
+                  {property.accumulatedDue && property.accumulatedDue > 0 && (
+                    <div className="flex items-center gap-1">
+                      <IndianRupee size={10} className={property.paymentStatus === 'overdue' ? 'text-red-600' : 'text-orange-600'} />
+                      <span className={`text-xs font-bold ${property.paymentStatus === 'overdue' ? 'text-red-600' : 'text-orange-600'}`}>
+                        {property.accumulatedDue.toLocaleString()}
+                      </span>
+                      <span className="text-[10px] text-gray-600">total</span>
+                    </div>
+                  )}
+                  {property.monthlyDue && property.monthlyDue > 0 && (
+                    <div className="flex items-center gap-1">
+                      <IndianRupee size={10} className={property.paymentStatus === 'overdue' ? 'text-red-500' : 'text-orange-500'} />
+                      <span className={`text-xs font-semibold ${property.paymentStatus === 'overdue' ? 'text-red-500' : 'text-orange-500'}`}>
+                        {property.monthlyDue.toLocaleString()}
+                      </span>
+                      <span className="text-[10px] text-gray-600">{selectedPeriod.label}</span>
+                    </div>
+                  )}
+                </div>
               )}
               {property.leaseStatus && property.leaseStatus.status !== 'active' && (
                 <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(property.leaseStatus.status)}`}>
@@ -600,6 +748,7 @@ export const PropertiesList: React.FC = () => {
                   { name: 'Properties', path: '/properties' },
                   { name: 'Payments', path: '/payments' },
                   { name: 'Documents', path: '/documents' },
+                  { name: 'Reports', path: '/reports' },
                   { name: 'Gallery', path: '/gallery' },
                   { name: 'Settings', path: '/settings' }
                 ].map((item) => (
@@ -640,6 +789,11 @@ export const PropertiesList: React.FC = () => {
               </div>
             </div>
           </div>
+          
+          {/* Second Row: Compact Period Selector */}
+          <div className="border-t border-white border-opacity-10 py-3">
+            <CompactPeriodSelector />
+          </div>
         </div>
       </header>
 
@@ -656,6 +810,23 @@ export const PropertiesList: React.FC = () => {
               Add Property
             </Button>
           </Link>
+        </div>
+
+        {/* Show Deleted Properties Toggle */}
+        <div className="mb-6">
+          <button
+            onClick={() => setShowDeleted(!showDeleted)}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg glass-card hover:bg-white hover:bg-opacity-10 transition-colors"
+          >
+            {showDeleted ? (
+              <CheckSquare className="w-5 h-5 text-green-800" />
+            ) : (
+              <Square className="w-5 h-5 text-glass-muted" />
+            )}
+            <span className="text-sm font-medium text-glass">
+              Show Deleted Properties
+            </span>
+          </button>
         </div>
 
         {/* Search and Filters */}

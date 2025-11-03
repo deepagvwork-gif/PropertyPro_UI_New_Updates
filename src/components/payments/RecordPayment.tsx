@@ -22,16 +22,19 @@ import { useAuth } from '../../hooks/useAuth';
 import { supabase } from '../../lib/supabase';
 import { formatDateDDMMYYYY, fromDateInput, getCurrentISTDateInput } from '../../utils/timezoneUtils';
 import { sanitizeText } from '../../utils/security';
+import { usePeriod } from '../../context/PeriodContext';
 
 interface PaymentForm {
   propertyId: string;
   amount: number;
   date: string;
-  method: 'cash' | 'upi' | 'bank_transfer' | 'cheque' | 'card' | '';
+  method: 'cash' | 'upi' | 'bank_transfer' | 'cheque' | 'card' | 'migrated' | '';
   reference: string;
   notes: string;
   paymentType: 'Rent' | 'Maintenance' | 'Security Deposit' | 'Other';
   paymentTypeDetails: string;
+  paymentPeriod: string; // Auto-allocated period for the payment (YYYY-MM format)
+  overridePeriod: boolean; // Whether to allow manual period selection
 }
 
 interface Property {
@@ -51,7 +54,9 @@ export const RecordPayment: React.FC = () => {
     reference: '',
     notes: '',
     paymentType: 'Rent',
-    paymentTypeDetails: ''
+    paymentTypeDetails: '',
+    paymentPeriod: '', // Will be auto-calculated
+    overridePeriod: false
   });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
@@ -59,9 +64,71 @@ export const RecordPayment: React.FC = () => {
   const [success, setSuccess] = useState(false);
   const [properties, setProperties] = useState<Property[]>([]);
   const [propertiesLoading, setPropertiesLoading] = useState(true);
+  const [availablePeriods, setAvailablePeriods] = useState<Array<{ value: string; label: string }>>([]);
   
   const { user, logout } = useAuth();
   const navigate = useNavigate();
+  const { refresh: refreshPeriodData } = usePeriod();
+
+  // Calculate oldest unpaid period for a property
+  const calculateOldestUnpaidPeriod = async (propertyId: string): Promise<string> => {
+    try {
+      const property = properties.find(p => p.id === propertyId);
+      if (!property?.leaseId) {
+        // Fallback to current month if no lease
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      }
+
+      // Get lease details
+      const { data: lease, error: leaseError } = await supabase
+        .from('leases')
+        .select('start_date, monthly_rent')
+        .eq('id', property.leaseId)
+        .single();
+
+      if (leaseError || !lease) {
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      }
+
+      // Get all payments for this lease
+      const { data: payments, error: paymentsError } = await supabase
+        .from('payments')
+        .select('payment_amount, payment_type')
+        .eq('lease_id', property.leaseId)
+        .eq('status', 'completed')
+        .neq('payment_type', 'Security Deposit')
+        .neq('payment_type', 'Maintenance');
+
+      if (paymentsError) {
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      }
+
+      // Calculate total rent paid
+      const totalPaid = (payments || []).reduce((sum, p) => sum + p.payment_amount, 0);
+      const monthlyRent = lease.monthly_rent;
+      const monthsPaid = Math.floor(totalPaid / monthlyRent);
+
+      // Calculate the oldest unpaid month
+      const leaseStart = new Date(lease.start_date);
+      const oldestUnpaidDate = new Date(leaseStart);
+      oldestUnpaidDate.setMonth(oldestUnpaidDate.getMonth() + monthsPaid);
+
+      // Don't go beyond current month
+      const now = new Date();
+      if (oldestUnpaidDate > now) {
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      }
+
+      return `${oldestUnpaidDate.getFullYear()}-${String(oldestUnpaidDate.getMonth() + 1).padStart(2, '0')}`;
+    } catch (error) {
+      console.error('Error calculating oldest unpaid period:', error);
+      const now = new Date();
+      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    }
+  };
 
   // Fetch properties from Supabase
   useEffect(() => {
@@ -122,6 +189,47 @@ export const RecordPayment: React.FC = () => {
 
     fetchProperties();
   }, [user?.id]);
+
+  // Auto-calculate payment period when property or date changes
+  useEffect(() => {
+    const autoCalculatePeriod = async () => {
+      if (!form.overridePeriod && form.propertyId && form.paymentType === 'Rent') {
+        // Calculate oldest unpaid period for rent payments
+        const oldestPeriod = await calculateOldestUnpaidPeriod(form.propertyId);
+        setForm(prev => ({ ...prev, paymentPeriod: oldestPeriod }));
+      } else if (!form.overridePeriod && form.date) {
+        // For non-rent payments, use payment date
+        const paymentDate = new Date(form.date);
+        const year = paymentDate.getFullYear();
+        const month = String(paymentDate.getMonth() + 1).padStart(2, '0');
+        const calculatedPeriod = `${year}-${month}`;
+        setForm(prev => ({ ...prev, paymentPeriod: calculatedPeriod }));
+      }
+    };
+
+    autoCalculatePeriod();
+  }, [form.propertyId, form.date, form.overridePeriod, form.paymentType, properties]);
+
+  // Generate available periods (last 12 months + current month)
+  useEffect(() => {
+    const periods: Array<{ value: string; label: string }> = [];
+    const now = new Date();
+    
+    for (let i = 0; i <= 12; i++) {
+      const periodDate = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const year = periodDate.getFullYear();
+      const month = periodDate.getMonth();
+      const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 
+                          'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      
+      periods.push({
+        value: `${year}-${String(month + 1).padStart(2, '0')}`,
+        label: `${monthNames[month]} ${year}`
+      });
+    }
+    
+    setAvailablePeriods(periods);
+  }, []);
 
   const handleLogout = async () => {
     await logout();
@@ -209,6 +317,18 @@ export const RecordPayment: React.FC = () => {
         throw new Error('No active lease found for this property');
       }
 
+      // Calculate payment_period: first day of the month based on payment_period selection
+      // If not set (for non-rent payments), use payment date
+      let paymentPeriodDate: Date;
+      if (form.paymentPeriod && form.paymentType === 'Rent') {
+        const [periodYear, periodMonth] = form.paymentPeriod.split('-').map(Number);
+        paymentPeriodDate = new Date(periodYear, periodMonth - 1, 1);
+      } else {
+        // For non-rent payments or if period not set, use payment date month
+        const paymentDate = new Date(form.date);
+        paymentPeriodDate = new Date(paymentDate.getFullYear(), paymentDate.getMonth(), 1);
+      }
+      
       // Insert payment into Supabase
       const { error } = await supabase
         .from('payments')
@@ -221,7 +341,8 @@ export const RecordPayment: React.FC = () => {
           notes: form.notes || null,
           payment_type: form.paymentType,
           payment_type_details: form.paymentType === 'Other' ? form.paymentTypeDetails : null,
-          status: 'completed'
+          status: 'completed',
+          payment_period: paymentPeriodDate.toISOString().split('T')[0] // Store as YYYY-MM-01
         });
 
       if (error) {
@@ -230,6 +351,9 @@ export const RecordPayment: React.FC = () => {
 
       setLoading(false);
       setSuccess(true);
+      
+      // Refresh period data to update all rent calculations
+      refreshPeriodData();
       
       setTimeout(() => {
         navigate('/payments');
@@ -342,6 +466,7 @@ export const RecordPayment: React.FC = () => {
                   { name: 'Properties', path: '/properties' },
                   { name: 'Payments', path: '/payments' },
                   { name: 'Documents', path: '/documents' },
+                  { name: 'Reports', path: '/reports' },
                   { name: 'Gallery', path: '/gallery' },
                   { name: 'Settings', path: '/settings' }
                 ].map((item) => (
@@ -525,6 +650,7 @@ export const RecordPayment: React.FC = () => {
                     <option value="bank_transfer">Bank Transfer</option>
                     <option value="cheque">Cheque</option>
                     <option value="card">Card</option>
+                    <option value="migrated">Migrated (Historical)</option>
                   </select>
                 </div>
                 {errors.method && (
@@ -574,6 +700,61 @@ export const RecordPayment: React.FC = () => {
                 </div>
                 {errors.paymentTypeDetails && (
                   <p className="text-sm text-red-600">{errors.paymentTypeDetails}</p>
+                )}
+              </div>
+            )}
+
+            {/* Payment Period Allocation (Rent payments only) */}
+            {form.paymentType === 'Rent' && (
+              <div className="glass rounded-lg p-4 space-y-4">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <h3 className="font-medium text-glass mb-1">Payment Period</h3>
+                    <p className="text-sm text-glass-muted">
+                      {form.overridePeriod 
+                        ? 'Select the rent period this payment should be allocated to'
+                        : 'Payment will be auto-allocated based on payment date'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setForm(prev => ({ ...prev, overridePeriod: !prev.overridePeriod }))}
+                    className="text-sm text-green-800 hover:text-green-900 font-medium px-3 py-1 rounded-lg hover:bg-white hover:bg-opacity-20 transition-colors"
+                  >
+                    {form.overridePeriod ? 'Auto-Allocate' : 'Manual Override'}
+                  </button>
+                </div>
+
+                {form.overridePeriod ? (
+                  <div className="space-y-2">
+                    <label className="block text-sm font-medium text-glass">Select Period</label>
+                    <div className="relative">
+                      <Calendar size={18} className="absolute left-3 top-1/2 transform -translate-y-1/2 text-glass-muted" />
+                      <select
+                        value={form.paymentPeriod}
+                        onChange={(e) => setForm(prev => ({ ...prev, paymentPeriod: e.target.value }))}
+                        className="w-full h-11 pl-10 pr-3 rounded-lg glass-input text-glass transition-all duration-200 focus:border-white"
+                      >
+                        <option value="">Select a period</option>
+                        {availablePeriods.map(period => (
+                          <option key={period.value} value={period.value}>
+                            {period.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 text-sm">
+                    <Calendar size={16} className="text-green-800" />
+                    <span className="text-glass">
+                      Will be allocated to: <span className="font-medium text-green-800">
+                        {form.paymentPeriod 
+                          ? availablePeriods.find(p => p.value === form.paymentPeriod)?.label 
+                          : 'Select payment date first'}
+                      </span>
+                    </span>
+                  </div>
                 )}
               </div>
             )}

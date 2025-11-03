@@ -14,9 +14,17 @@ import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { Home, Zap, DollarSign, MessageCircle, Building, Users, Star, Clock, TrendingUp } from 'lucide-react';
 import { useAuth } from './hooks/useAuth';
 import { useNavigate } from 'react-router-dom';
+import { PeriodProvider } from './context/PeriodContext';
+import { HistoricalLeasesProvider } from './context/HistoricalLeasesContext';
 
 // Import notification test utility (available in console)
 // import './utils/testNotificationGeneration'; // Commented out to prevent interference with auth
+
+// Import debug utility (available in console as window.debugPropertyLedger)
+import './utils/debugLedger';
+import './utils/reallocatePayments';
+// import './utils/autoFixPayments'; // Auto-fixes payment allocation issues on app load
+// import './utils/forceReallocate'; // FORCE reallocation NOW - DISABLED to stop infinite loop
 
 // Import Real Auth Pages
 import { LoginPage } from './components/auth/LoginPage';
@@ -24,6 +32,8 @@ import { SignupPage } from './components/auth/SignupPage';
 import { ResetPasswordPage } from './components/auth/ResetPasswordPage';
 import { NewPasswordPage } from './components/auth/NewPasswordPage';
 import { VerificationPage } from './components/auth/VerificationPage';
+import { ConfirmationSuccessPage } from './components/auth/ConfirmationSuccessPage';
+import { AuthCallback } from './components/auth/AuthCallback';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import { Dashboard } from './components/dashboard/Dashboard';
 import { PropertiesList } from './components/properties/PropertiesList';
@@ -38,6 +48,7 @@ import { DocumentUpload } from './components/documents/DocumentUpload';
 import { DocumentViewer } from './components/documents/DocumentViewer';
 import { Gallery } from './pages/Gallery';
 import { SettingsPage } from './components/settings/SettingsPage';
+import { Reports } from './components/reports/Reports';
 import { GlobalLayout } from './components/layout/GlobalLayout';
 import AIChatbot from './components/ui/AIChatbot';
 
@@ -307,8 +318,10 @@ function App() {
   
   return (
     <ErrorBoundary>
-      <Router>
-        <Routes>
+      <PeriodProvider>
+        <HistoricalLeasesProvider>
+          <Router>
+          <Routes>
           {/* Landing Page */}
           <Route path="/" element={<LandingPage />} />
           
@@ -318,6 +331,8 @@ function App() {
           <Route path="/auth/reset" element={<ResetPasswordPage />} />
           <Route path="/auth/new-password" element={<NewPasswordPage />} />
           <Route path="/auth/verify" element={<VerificationPage />} />
+          <Route path="/auth/confirmation-success" element={<ConfirmationSuccessPage />} />
+          <Route path="/auth/callback" element={<AuthCallback />} />
 
           {/* Protected Routes - Dashboard */}
           <Route path="/dashboard" element={
@@ -413,6 +428,15 @@ function App() {
             </ProtectedRoute>
           } />
 
+          {/* Protected Routes - Reports */}
+          <Route path="/reports" element={
+            <ProtectedRoute>
+              <GlobalLayout>
+                <Reports />
+              </GlobalLayout>
+            </ProtectedRoute>
+          } />
+
           {/* Protected Routes - Settings */}
           <Route path="/settings" element={
             <ProtectedRoute>
@@ -431,14 +455,16 @@ function App() {
 
           {/* Catch-all route - redirect to landing page */}
           <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-        
-        {/* AI Chatbot Widget - Available on all pages */}
-        <AIChatbot 
-          position={chatbotPosition} 
-          onPositionChange={setChatbotPosition}
-        />
-      </Router>
+          </Routes>
+          
+          {/* AI Chatbot Widget - Available on all pages */}
+          <AIChatbot 
+            position={chatbotPosition} 
+            onPositionChange={setChatbotPosition}
+          />
+          </Router>
+        </HistoricalLeasesProvider>
+      </PeriodProvider>
     </ErrorBoundary>
   );
 }

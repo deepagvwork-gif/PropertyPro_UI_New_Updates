@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, MapPin, IndianRupee, User, Phone, Mail, Calendar, FileText, Upload, CreditCard, LogOut, HelpCircle, CreditCard as Edit, Trash2, Download, Eye, CheckCircle, AlertTriangle, Clock, X, Send, MessageCircle, Save, AlertCircle, Image as ImageIcon } from 'lucide-react';
+import { ArrowLeft, MapPin, IndianRupee, User, Phone, Mail, Calendar, FileText, Upload, CreditCard, LogOut, HelpCircle, CreditCard as Edit, Trash2, Download, Eye, CheckCircle, AlertTriangle, Clock, X, Send, MessageCircle, Save, AlertCircle, Image as ImageIcon, TrendingUp } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { Input } from '../webapp-ui/Input';
 import { Logo } from '../ui/Logo';
@@ -24,6 +24,12 @@ import {
   getDurationFromMonths,
   calculateDurationMonths
 } from '../../utils/leaseDuration';
+import { usePeriod } from '../../context/PeriodContext';
+import { useAccumulatedRentStatus } from '../../hooks/useAccumulatedRentStatus';
+import { useRentLedger } from '../../hooks/useRentLedger';
+import { HistoricalPaymentsWizard } from './HistoricalPaymentsWizard';
+import { getCurrentUTC } from '../../utils/timezoneUtils';
+import { generateLedgerEntriesForLease, allocatePaymentToLedger } from '../../utils/rentLedger';
 
 interface Property {
   id: string;
@@ -61,11 +67,13 @@ interface PaymentHistory {
 interface PaymentForm {
   amount: number;
   date: string;
-  method: 'cash' | 'upi' | 'bank_transfer' | 'cheque' | 'card' | '';
+  method: 'cash' | 'upi' | 'bank_transfer' | 'cheque' | 'card' | 'migrated' | '';
   reference: string;
   notes: string;
   paymentType: 'Rent' | 'Maintenance' | 'Security Deposit' | 'Other';
   paymentTypeDetails: string;
+  paymentPeriod: string; // YYYY-MM format
+  overridePeriod: boolean;
 }
 
 interface ContactForm {
@@ -118,6 +126,7 @@ const availableAmenities = [
 
 export const PropertyDetails: React.FC = () => {
   const { id } = useParams<{ id: string }>();
+  const { selectedPeriod } = usePeriod();
   const [activeTab, setActiveTab] = useState('overview');
   const [showRecordPayment, setShowRecordPayment] = useState(false);
   const [showContactTenant, setShowContactTenant] = useState(false);
@@ -127,6 +136,24 @@ export const PropertyDetails: React.FC = () => {
   const [showDeleteTenantConfirm, setShowDeleteTenantConfirm] = useState(false);
   const [isEditMode, setIsEditMode] = useState(false);
   const [messageModalOpen, setMessageModalOpen] = useState(false);
+  const [showHistoricalPaymentsWizard, setShowHistoricalPaymentsWizard] = useState(false);
+  const [showEndLeaseConfirm, setShowEndLeaseConfirm] = useState(false);
+  const [showDeleteLeaseConfirm, setShowDeleteLeaseConfirm] = useState(false);
+  const [showAddLeaseForm, setShowAddLeaseForm] = useState(false);
+  const [useExistingTenant, setUseExistingTenant] = useState(false);
+  const [pastTenants, setPastTenants] = useState<Array<{id: string; name: string; phone: string; email: string}>>([]);
+  const [selectedTenantId, setSelectedTenantId] = useState('');
+  const [newLeaseForm, setNewLeaseForm] = useState({
+    tenantName: '',
+    tenantPhone: '',
+    tenantEmail: '',
+    leaseStart: '',
+    leaseEnd: '',
+    rent: 0,
+    securityDeposit: 0,
+    maintenanceCharges: 0,
+    leaseDuration: { value: 1, unit: 'years' as 'months' | 'years' | 'custom' }
+  });
   
   // Supabase data states
   const [property, setProperty] = useState<Property | null>(null);
@@ -141,6 +168,34 @@ export const PropertyDetails: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [leaseStatus, setLeaseStatus] = useState<any>(null);
+  
+  // Prepare data for accumulated rent hook
+  const propertiesForRent = property && rawPropertyData?.leases?.find((l: any) => l.is_active) ? [{
+    id: property.id,
+    name: property.name,
+    address: property.address,
+    lease_id: leaseId,
+    monthly_rent: property.rent,
+    start_date: property.leaseStart,
+    end_date: property.leaseEnd,
+    is_active: true
+  }] : [];
+  
+  // Use accumulated rent status hook
+  // Use rent ledger for accurate status
+  // Convert selectedPeriod to Date (first day of the selected month)
+  // Memoize to prevent infinite re-renders
+  const periodDate = React.useMemo(
+    () => new Date(selectedPeriod.year, selectedPeriod.month, 1),
+    [selectedPeriod.year, selectedPeriod.month]
+  );
+  const { status: ledgerStatus } = useRentLedger(id || null, periodDate);
+  
+  // Fallback to calculated status for properties without ledger
+  const { getPropertyStatus } = useAccumulatedRentStatus(
+    propertiesForRent,
+    id ? [id] : []
+  );
   const [paymentForm, setPaymentForm] = useState<PaymentForm>({
     amount: 0,
     date: getCurrentISTDateInput(), // Current date in IST for input
@@ -148,7 +203,9 @@ export const PropertyDetails: React.FC = () => {
     reference: '',
     notes: '',
     paymentType: 'Rent',
-    paymentTypeDetails: ''
+    paymentTypeDetails: '',
+    paymentPeriod: '',
+    overridePeriod: false
   });
   const [contactForm, setContactForm] = useState<ContactForm>({
     subject: '',
@@ -493,34 +550,37 @@ export const PropertyDetails: React.FC = () => {
   }, [propertyImages]);
 
 
-  // Calculate payment status when lease and payments data are available
+  // Calculate payment status using ledger or accumulated rent status
   useEffect(() => {
-    if (property && leaseId && rentPayments.length >= 0 && property.status === 'occupied') {
-      const propertyWithLease: PropertyWithLease = {
-        id: property.id,
-        lease_id: leaseId,
-        monthly_rent: property.rent,
-        start_date: property.leaseStart,
-        is_active: true
-      };
-
-      const rentStatus = calculateRentStatus(propertyWithLease, rentPayments);
+    if (property && id) {
+      // Prefer ledger status over calculated status
+      const statusToUse = ledgerStatus || getPropertyStatus(id);
       
-      // Update the due amount
-      setDueAmount(rentStatus.amount);
-      
-      // Only update if the payment status has actually changed
-      if (property.paymentStatus !== rentStatus.status) {
-        setProperty(prev => prev ? {
-          ...prev,
-          paymentStatus: rentStatus.status
-        } : null);
+      if (statusToUse) {
+        // Update due amount to accumulated amount
+        setDueAmount(statusToUse.accumulatedAmount);
+        
+        // Determine payment status from ledger or accumulated data
+        let newPaymentStatus: 'paid' | 'pending' | 'overdue' = 'paid';
+        if (statusToUse.overdueAmount > 0) {
+          newPaymentStatus = 'overdue';
+        } else if (statusToUse.pendingAmount > 0 || statusToUse.accumulatedAmount > 0) {
+          newPaymentStatus = 'pending';
+        }
+        
+        // Only update if the payment status has actually changed
+        if (property.paymentStatus !== newPaymentStatus) {
+          setProperty(prev => prev ? {
+            ...prev,
+            paymentStatus: newPaymentStatus
+          } : null);
+        }
+      } else if (property.status !== 'occupied') {
+        // Reset due amount if property is vacant
+        setDueAmount(0);
       }
-    } else {
-      // Reset due amount if property is vacant or no lease
-      setDueAmount(0);
     }
-  }, [leaseId, rentPayments, property?.id, property?.rent, property?.leaseStart, property?.status]);
+  }, [id, property?.id, property?.status, ledgerStatus, getPropertyStatus]);
 
   // Handle leaseId when property status changes
   useEffect(() => {
@@ -530,6 +590,64 @@ export const PropertyDetails: React.FC = () => {
       }
     }
   }, [property?.status, property?.tenant]);
+
+  // Auto-calculate payment period when date or property changes (for Rent payments)
+  useEffect(() => {
+    const autoCalculatePeriod = async () => {
+      if (!paymentForm.overridePeriod && id && paymentForm.paymentType === 'Rent') {
+        // Prefer ledger data for finding unpaid months
+        const statusToUse = ledgerStatus || getPropertyStatus(id);
+        
+        if (statusToUse && statusToUse.monthlyBreakdown && statusToUse.monthlyBreakdown.length > 0) {
+          // Find the first unpaid month
+          const firstUnpaidMonth = statusToUse.monthlyBreakdown.find((m: any) => 
+            ledgerStatus ? m.balance > 0 : m.unpaidAmount > 0
+          );
+          
+          if (firstUnpaidMonth) {
+            // Format period correctly
+            let periodStr: string;
+            if (ledgerStatus) {
+              // Ledger returns {month: "Jan", year: 2025}
+              const monthNum = new Date(`${firstUnpaidMonth.month} 1, ${firstUnpaidMonth.year}`).getMonth() + 1;
+              periodStr = `${firstUnpaidMonth.year}-${String(monthNum).padStart(2, '0')}`;
+            } else {
+              // Accumulated status returns {period: "2025-01"}
+              periodStr = (firstUnpaidMonth as any).period;
+            }
+            
+            setPaymentForm(prev => ({
+              ...prev,
+              paymentPeriod: periodStr
+            }));
+            return;
+          }
+        }
+        
+        // Fallback: use payment date's month if no unpaid months found
+        const paymentDate = new Date(paymentForm.date);
+        const year = paymentDate.getFullYear();
+        const month = String(paymentDate.getMonth() + 1).padStart(2, '0');
+        const calculatedPeriod = `${year}-${month}`;
+        setPaymentForm(prev => ({
+          ...prev,
+          paymentPeriod: calculatedPeriod
+        }));
+      } else if (paymentForm.paymentType !== 'Rent' && !paymentForm.overridePeriod) {
+        // For non-rent payments, use payment date's month
+        const paymentDate = new Date(paymentForm.date);
+        const year = paymentDate.getFullYear();
+        const month = String(paymentDate.getMonth() + 1).padStart(2, '0');
+        const calculatedPeriod = `${year}-${month}`;
+        setPaymentForm(prev => ({
+          ...prev,
+          paymentPeriod: calculatedPeriod
+        }));
+      }
+    };
+
+    autoCalculatePeriod();
+  }, [paymentForm.date, paymentForm.overridePeriod, paymentForm.paymentType, id, ledgerStatus, getPropertyStatus]);
 
   const handleLogout = async () => {
     await logout();
@@ -616,8 +734,27 @@ export const PropertyDetails: React.FC = () => {
         throw new Error('No active lease found for this property');
       }
 
+      // Determine payment period - always set it for rent payments
+      let paymentPeriodDate: string;
+      if (paymentForm.paymentPeriod && paymentForm.paymentType === 'Rent') {
+        // Use the calculated or overridden period
+        const [year, month] = paymentForm.paymentPeriod.split('-');
+        paymentPeriodDate = `${year}-${month}-01`;
+      } else {
+        // Fallback: use payment date's month
+        const paymentDate = new Date(paymentForm.date);
+        const year = paymentDate.getFullYear();
+        const month = String(paymentDate.getMonth() + 1).padStart(2, '0');
+        paymentPeriodDate = `${year}-${month}-01`;
+      }
+
+      // Validation: payment_period should always be set for Rent payments
+      if (paymentForm.paymentType === 'Rent' && !paymentForm.paymentPeriod) {
+        console.warn('Payment period was not set, using fallback');
+      }
+
       // Insert payment into Supabase
-      const { error } = await supabase
+      const { data: payment, error } = await supabase
         .from('payments')
         .insert({
           lease_id: leaseId,
@@ -628,11 +765,30 @@ export const PropertyDetails: React.FC = () => {
           notes: paymentForm.notes || null,
           payment_type: paymentForm.paymentType,
           payment_type_details: paymentForm.paymentType === 'Other' ? paymentForm.paymentTypeDetails : null,
+          payment_period: paymentPeriodDate,
           status: 'completed'
-        });
+        })
+        .select()
+        .single();
 
       if (error) {
         throw error;
+      }
+
+      // Allocate payment to ledger (only for rent payments)
+      if (paymentForm.paymentType === 'Rent' && payment) {
+        try {
+          await allocatePaymentToLedger(
+            payment.id,
+            leaseId,
+            paymentForm.amount,
+            new Date(paymentForm.date),
+            paymentForm.paymentPeriod ? new Date(paymentPeriodDate) : undefined
+          );
+        } catch (ledgerError) {
+          console.error('Failed to allocate payment to ledger:', ledgerError);
+          // Non-fatal error - payment is already recorded
+        }
       }
 
       // Reset form
@@ -643,7 +799,9 @@ export const PropertyDetails: React.FC = () => {
         reference: '',
         notes: '',
         paymentType: 'Rent',
-        paymentTypeDetails: ''
+        paymentTypeDetails: '',
+        paymentPeriod: '',
+        overridePeriod: false
       });
 
       setLoading(false);
@@ -657,6 +815,363 @@ export const PropertyDetails: React.FC = () => {
       console.error('Error recording payment:', err);
       alert('Failed to record payment: ' + err.message);
       setLoading(false);
+    }
+  };
+
+  const handleSubmitHistoricalPayments = async (payments: Array<{ period: string; amount: number }>) => {
+    if (!leaseId || payments.length === 0) {
+      setShowHistoricalPaymentsWizard(false);
+      return;
+    }
+    
+    setLoading(true);
+    try {
+      // Insert all historical payments with 'migrated' method and allocate to ledger
+      for (const p of payments) {
+        const paymentPeriod = new Date(`${p.period}-01`);
+        
+        const { data: payment, error: paymentError } = await supabase
+          .from('payments')
+          .insert({
+            lease_id: leaseId,
+            payment_amount: Number(p.amount), // Ensure it's a number
+            payment_date: getCurrentUTC(), // Today's date
+            payment_method: 'migrated',
+            payment_type: 'Rent',
+            payment_period: `${p.period}-01`, // Convert YYYY-MM to YYYY-MM-01
+            status: 'completed',
+            notes: 'Historical payment recorded via wizard'
+          })
+          .select()
+          .single();
+        
+        if (paymentError) {
+          throw paymentError;
+        }
+        
+        // Allocate payment to ledger
+        await allocatePaymentToLedger(
+          payment.id,
+          leaseId,
+          Number(p.amount),
+          new Date(),
+          paymentPeriod
+        );
+      }
+      
+      setLoading(false);
+      setShowHistoricalPaymentsWizard(false);
+      
+      // Refresh payment data
+      await fetchPaymentData();
+      
+      alert(`Successfully recorded ${payments.length} historical payment(s)!`);
+    } catch (err: any) {
+      console.error('Error submitting historical payments:', err);
+      setLoading(false);
+      alert(`Failed to record historical payments: ${err.message}\n\nPlease try again or contact support if the issue persists.`);
+    }
+  };
+
+  const handleEndLease = async () => {
+    if (!leaseId) return;
+    
+    setLoading(true);
+    try {
+      // Get the tenant_id from the lease
+      const { data: leaseData, error: leaseQueryError } = await supabase
+        .from('leases')
+        .select('tenant_id')
+        .eq('id', leaseId)
+        .single();
+
+      if (leaseQueryError) throw leaseQueryError;
+      const tenantId = leaseData?.tenant_id;
+
+      // Set lease as inactive WITHOUT changing the end_date
+      // End dating a lease just marks it inactive, doesn't change the contract end date
+      const { error } = await supabase
+        .from('leases')
+        .update({
+          is_active: false,
+          updated_at: getCurrentUTC()
+        })
+        .eq('id', leaseId);
+
+      if (error) throw error;
+
+      // Update property status to vacant
+      await supabase
+        .from('properties')
+        .update({ status: 'vacant' })
+        .eq('id', property?.id);
+
+      // Mark tenant as inactive if they don't have any other active leases
+      if (tenantId) {
+        const { data: otherActiveLeases } = await supabase
+          .from('leases')
+          .select('id')
+          .eq('tenant_id', tenantId)
+          .eq('is_active', true)
+          .limit(1);
+
+        if (!otherActiveLeases || otherActiveLeases.length === 0) {
+          await supabase
+            .from('tenants')
+            .update({ 
+              is_active: false,
+              current_property_id: null
+            })
+            .eq('id', tenantId);
+        }
+      }
+
+      setShowEndLeaseConfirm(false);
+      alert('Lease marked as inactive successfully. Property is now vacant.');
+      
+      // Refresh the page to reload all data
+      window.location.reload();
+    } catch (err: any) {
+      console.error('Error ending lease:', err);
+      setLoading(false);
+      alert(`Failed to end lease: ${err.message}`);
+    }
+  };
+
+  const handleDeleteLease = async () => {
+    if (!leaseId) return;
+    
+    setLoading(true);
+    try {
+      // Get the tenant_id from the lease before deletion
+      const { data: leaseData, error: leaseQueryError } = await supabase
+        .from('leases')
+        .select('tenant_id')
+        .eq('id', leaseId)
+        .single();
+
+      if (leaseQueryError) throw leaseQueryError;
+      const tenantId = leaseData?.tenant_id;
+
+      // Delete the lease (CASCADE will handle rent_ledger and payments)
+      const { error: deleteError } = await supabase
+        .from('leases')
+        .delete()
+        .eq('id', leaseId);
+
+      if (deleteError) throw deleteError;
+
+      // Check if property has any other active leases
+      const { data: remainingLeases, error: leasesError } = await supabase
+        .from('leases')
+        .select('id')
+        .eq('property_id', property?.id)
+        .eq('is_active', true)
+        .limit(1);
+
+      if (leasesError) throw leasesError;
+
+      // If no active leases remain, set property to vacant
+      if (!remainingLeases || remainingLeases.length === 0) {
+        await supabase
+          .from('properties')
+          .update({ status: 'vacant' })
+          .eq('id', property?.id);
+      }
+
+      // Check if tenant has any other active leases
+      if (tenantId) {
+        const { data: tenantLeases, error: tenantLeasesError } = await supabase
+          .from('leases')
+          .select('id')
+          .eq('tenant_id', tenantId)
+          .eq('is_active', true)
+          .limit(1);
+
+        if (tenantLeasesError) throw tenantLeasesError;
+
+        // If tenant has no other active leases, mark as inactive
+        if (!tenantLeases || tenantLeases.length === 0) {
+          await supabase
+            .from('tenants')
+            .update({ 
+              is_active: false,
+              current_property_id: null
+            })
+            .eq('id', tenantId);
+        }
+      }
+
+      setShowDeleteLeaseConfirm(false);
+      alert('Lease and all related data deleted successfully.');
+      
+      // Refresh the page to reload all data
+      window.location.reload();
+    } catch (err: any) {
+      console.error('Error deleting lease:', err);
+      setLoading(false);
+      alert(`Failed to delete lease: ${err.message}`);
+    }
+  };
+
+  const fetchPastTenants = async () => {
+    if (!user?.id || !property?.id) return;
+    
+    try {
+      // Fetch past tenants for THIS specific property only
+      const { data, error } = await supabase
+        .from('tenants')
+        .select(`
+          id, 
+          name, 
+          phone, 
+          email,
+          leases!inner(
+            property_id
+          )
+        `)
+        .eq('leases.property_id', property.id)
+        .order('name');
+      
+      if (error) throw error;
+      
+      // Remove duplicates (tenant may have multiple leases on same property)
+      const uniqueTenants = Array.from(
+        new Map((data || []).map(t => [t.id, { id: t.id, name: t.name, phone: t.phone, email: t.email }])).values()
+      );
+      
+      setPastTenants(uniqueTenants);
+    } catch (err) {
+      console.error('Error fetching past tenants:', err);
+    }
+  };
+
+  const handleAddNewLease = async () => {
+    if (!property) return;
+
+    // Validation for new tenant
+    if (!useExistingTenant) {
+      if (!newLeaseForm.tenantName.trim() || !newLeaseForm.tenantPhone.trim() || 
+          !newLeaseForm.leaseStart || !newLeaseForm.leaseEnd) {
+        alert('Please fill in all required fields');
+        return;
+      }
+    } else {
+      // Validation for existing tenant
+      if (!selectedTenantId || !newLeaseForm.leaseStart || !newLeaseForm.leaseEnd) {
+        alert('Please select a tenant and fill in all lease details');
+        return;
+      }
+    }
+
+    const dateValidationError = validateLeaseDates(newLeaseForm.leaseStart, newLeaseForm.leaseEnd);
+    if (dateValidationError) {
+      alert(`Lease date validation error: ${dateValidationError}`);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      let tenantId: string;
+      const newLeaseId = crypto.randomUUID();
+
+      if (useExistingTenant) {
+        // Use existing tenant
+        tenantId = selectedTenantId;
+        
+        // Update tenant's current property and mark as active
+        const { error: tenantUpdateError } = await supabase
+          .from('tenants')
+          .update({ 
+            current_property_id: property.id,
+            is_active: true
+          })
+          .eq('id', tenantId);
+        
+        if (tenantUpdateError) throw tenantUpdateError;
+      } else {
+        // Create new tenant
+        tenantId = crypto.randomUUID();
+        
+        const { error: tenantError } = await supabase
+          .from('tenants')
+          .insert({
+            id: tenantId,
+            name: newLeaseForm.tenantName,
+            phone: newLeaseForm.tenantPhone,
+            email: newLeaseForm.tenantEmail,
+            current_property_id: property.id,
+            is_active: true
+          });
+
+        if (tenantError) throw tenantError;
+      }
+
+      // Create lease
+      const { error: leaseError } = await supabase
+        .from('leases')
+        .insert({
+          id: newLeaseId,
+          property_id: property.id,
+          tenant_id: tenantId,
+          start_date: newLeaseForm.leaseStart,
+          end_date: newLeaseForm.leaseEnd,
+          monthly_rent: newLeaseForm.rent,
+          security_deposit: newLeaseForm.securityDeposit,
+          maintenance_charges: newLeaseForm.maintenanceCharges,
+          is_active: true,
+          created_at: getCurrentUTC(),
+          updated_at: getCurrentUTC()
+        });
+
+      if (leaseError) throw leaseError;
+
+      // Generate ledger entries for the new lease
+      try {
+        await generateLedgerEntriesForLease(
+          newLeaseId,
+          property.id,
+          tenantId,
+          user?.id || '',
+          new Date(newLeaseForm.leaseStart),
+          newLeaseForm.leaseEnd ? new Date(newLeaseForm.leaseEnd) : null,
+          newLeaseForm.rent
+        );
+        console.log('Ledger entries generated for new lease');
+      } catch (ledgerError) {
+        console.error('Failed to generate ledger entries:', ledgerError);
+        // Non-fatal error - continue with lease creation
+      }
+
+      // Update property status to occupied
+      await supabase
+        .from('properties')
+        .update({ status: 'occupied' })
+        .eq('id', property.id);
+
+      setShowAddLeaseForm(false);
+      
+      // Reset form
+      setNewLeaseForm({
+        tenantName: '',
+        tenantPhone: '',
+        tenantEmail: '',
+        leaseStart: '',
+        leaseEnd: '',
+        rent: 0,
+        securityDeposit: 0,
+        maintenanceCharges: 0,
+        leaseDuration: { value: 1, unit: 'years' }
+      });
+      
+      alert('New lease added successfully!');
+      
+      // Refresh the page to reload all data
+      window.location.reload();
+    } catch (err: any) {
+      console.error('Error adding lease:', err);
+      setLoading(false);
+      alert(`Failed to add lease: ${err.message}`);
     }
   };
 
@@ -831,15 +1346,6 @@ export const PropertyDetails: React.FC = () => {
   const handleSaveChanges = async () => {
     if (!property) return;
     
-    // Validate lease dates if tenant info is provided
-    if (editForm.tenantName.trim() && editForm.leaseStart && editForm.leaseEnd) {
-      const dateValidationError = validateLeaseDates(editForm.leaseStart, editForm.leaseEnd);
-      if (dateValidationError) {
-        alert(`Lease date validation error: ${dateValidationError}`);
-        return;
-      }
-    }
-    
     setLoading(true);
     try {
       // Update property details
@@ -857,8 +1363,32 @@ export const PropertyDetails: React.FC = () => {
         throw propError;
       }
 
-      // Update lease details if there's an active lease
-      if (leaseId) {
+      // Update tenant contact info (phone & email only, NOT name)
+      if (leaseId && editForm.tenantName.trim()) {
+        const { data: leaseData, error: leaseFetchError } = await supabase
+          .from('leases')
+          .select('tenant_id')
+          .eq('id', leaseId)
+          .eq('is_active', true)
+          .single();
+
+        if (!leaseFetchError && leaseData?.tenant_id) {
+          const { error: tenantError } = await supabase
+            .from('tenants')
+            .update({
+              phone: editForm.tenantPhone,
+              email: editForm.tenantEmail
+            })
+            .eq('id', leaseData.tenant_id);
+
+          if (tenantError) {
+            console.warn('Error updating tenant contact info:', tenantError);
+          }
+        }
+      }
+
+      // REMOVED: lease editing (use End Lease / Add New Lease buttons instead)
+      if (false && leaseId) {
         // Create timestamp in local timezone format for updated_at
         const now = new Date();
         const year = now.getFullYear();
@@ -1132,6 +1662,16 @@ export const PropertyDetails: React.FC = () => {
     
     setLoading(true);
     try {
+      // Get the tenant_id from the lease first
+      const { data: leaseData, error: leaseQueryError } = await supabase
+        .from('leases')
+        .select('tenant_id')
+        .eq('id', leaseId)
+        .single();
+
+      if (leaseQueryError) throw leaseQueryError;
+      const tenantId = leaseData?.tenant_id;
+
       // Store timestamp in local timezone format to match existing data
       const now = new Date();
       const year = now.getFullYear();
@@ -1171,6 +1711,26 @@ export const PropertyDetails: React.FC = () => {
 
       if (propError) {
         console.warn('Error updating property status:', propError);
+      }
+
+      // Mark tenant as inactive if they don't have any other active leases
+      if (tenantId) {
+        const { data: otherActiveLeases } = await supabase
+          .from('leases')
+          .select('id')
+          .eq('tenant_id', tenantId)
+          .eq('is_active', true)
+          .limit(1);
+
+        if (!otherActiveLeases || otherActiveLeases.length === 0) {
+          await supabase
+            .from('tenants')
+            .update({ 
+              is_active: false,
+              current_property_id: null
+            })
+            .eq('id', tenantId);
+        }
       }
 
       // Update the property state
@@ -1299,6 +1859,7 @@ export const PropertyDetails: React.FC = () => {
                   { name: 'Properties', path: '/properties' },
                   { name: 'Payments', path: '/payments' },
                   { name: 'Documents', path: '/documents' },
+                  { name: 'Reports', path: '/reports' },
                   { name: 'Gallery', path: '/gallery' },
                   { name: 'Settings', path: '/settings' }
                 ].map((item) => (
@@ -1389,28 +1950,100 @@ export const PropertyDetails: React.FC = () => {
         {/* Property Header */}
         <div className="glass-card rounded-xl p-6 mb-8">
           <div className="flex flex-col lg:flex-row gap-6">
-            <div className="w-full lg:w-80 h-60 relative">
-              <ImageWithFallback
-                src={currentProperty.image}
-                alt={currentProperty.name}
-                className="w-full h-full rounded-lg object-cover"
-                fallbackText="No Image"
-              />
+            <div className="w-full lg:w-80 space-y-4">
+              <div className="h-60 relative">
+                <ImageWithFallback
+                  src={currentProperty.image}
+                  alt={currentProperty.name}
+                  className="w-full h-full rounded-lg object-cover"
+                  fallbackText="No Image"
+                />
+                
+                {/* Gallery management hint in edit mode */}
+                {isEditMode && (
+                  <div className="absolute bottom-2 right-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setActiveTab('gallery')}
+                      className="bg-white bg-opacity-20 border-white text-white hover:bg-opacity-30"
+                    >
+                      <Eye size={14} className="mr-1" />
+                      Manage Images
+                    </Button>
+                  </div>
+                )}
+              </div>
               
-              {/* Gallery management hint in edit mode */}
-              {isEditMode && (
-                <div className="absolute bottom-2 right-2">
-                  <Button
-                    size="sm"
+              {/* Action Buttons */}
+              <div className="flex flex-col gap-2">
+                <Button className="flex items-center gap-2 justify-start" onClick={() => setShowRecordPayment(true)}>
+                  <CreditCard size={16} />
+                  Record Payment
+                </Button>
+                
+                {/* Historical Payments Button - Only show if property has a lease with past months */}
+                {leaseId && property?.leaseStart && new Date(property.leaseStart) < new Date() && (
+                  <Button 
                     variant="outline"
-                    onClick={() => setActiveTab('gallery')}
-                    className="bg-white bg-opacity-20 border-white text-white hover:bg-opacity-30"
+                    className="flex items-center gap-2 justify-start"
+                    onClick={() => setShowHistoricalPaymentsWizard(true)}
+                    title="Mark past rent payments as paid"
                   >
-                    <Eye size={14} className="mr-1" />
-                    Manage Images
+                    <Calendar size={16} />
+                    Historical Payments
                   </Button>
-                </div>
-              )}
+                )}
+                
+                <Button 
+                  variant="outline" 
+                  className="flex items-center gap-2 justify-start" 
+                  onClick={handleOpenMessageModal}
+                  disabled={currentProperty.status === 'vacant'}
+                  title={currentProperty.status === 'vacant' ? 'No tenant to message' : 'Send message to tenant'}
+                >
+                  <Mail size={16} />
+                  Message Tenant
+                </Button>
+                
+                {/* End Lease Button - Only show if property has active lease */}
+                {currentProperty.status === 'occupied' && leaseId && (
+                  <Button 
+                    variant="outline"
+                    className="flex items-center gap-2 justify-start border-orange-300 text-orange-700 hover:bg-orange-50"
+                    onClick={() => setShowEndLeaseConfirm(true)}
+                    title="End the current lease and mark property as vacant"
+                  >
+                    <X size={16} />
+                    End Lease
+                  </Button>
+                )}
+                
+                {/* Delete Lease Button - Only show if property has active lease */}
+                {currentProperty.status === 'occupied' && leaseId && (
+                  <Button 
+                    variant="outline"
+                    className="flex items-center gap-2 justify-start border-red-300 text-red-700 hover:bg-red-50"
+                    onClick={() => setShowDeleteLeaseConfirm(true)}
+                    title="Permanently delete this lease and all related data"
+                  >
+                    <Trash2 size={16} />
+                    Delete Lease
+                  </Button>
+                )}
+                
+                {/* Add New Lease Button - Only show if property is vacant */}
+                {currentProperty.status === 'vacant' && (
+                  <Button 
+                    className="flex items-center gap-2 justify-start"
+                    onClick={() => setShowAddLeaseForm(true)}
+                    title="Add a new lease and tenant"
+                  >
+                    <User size={16} />
+                    Add New Lease
+                  </Button>
+                )}
+              </div>
             </div>
             
             <div className="flex-1">
@@ -1526,23 +2159,108 @@ export const PropertyDetails: React.FC = () => {
                 </div>
               )}
 
+              {/* Accumulated Rent Status Card */}
+              {id && currentProperty.status === 'occupied' && (() => {
+                const rentStatus = ledgerStatus || getPropertyStatus(id);
+                if (!rentStatus) return null;
+                
+                // Determine status from amounts (computed from ledger data)
+                const status = rentStatus.overdueAmount > 0 ? 'overdue' :
+                              (rentStatus.pendingAmount > 0 || rentStatus.accumulatedAmount > 0) ? 'pending' :
+                              'paid';
+                
+                return (
+                  <div className="glass-card rounded-xl p-6 mb-6">
+                    <div className="flex items-center justify-between mb-4">
+                      <h3 className="text-lg font-semibold text-glass flex items-center gap-2">
+                        <TrendingUp className="w-5 h-5 text-green-800" />
+                        Rent Status for {selectedPeriod.label}
+                      </h3>
+                      <span className={`px-3 py-1 rounded-full text-sm font-medium ${
+                        status === 'paid' ? 'bg-green-100 text-green-800' :
+                        status === 'pending' ? 'bg-orange-100 text-orange-700' :
+                        'bg-red-100 text-red-700'
+                      }`}>
+                        {status.toUpperCase()}
+                      </span>
+                    </div>
+                    
+                    <div className="grid grid-cols-2 md:grid-cols-3 gap-4 mb-6">
+                      <div className="glass rounded-lg p-4">
+                        <p className="text-2xl font-bold text-orange-600">₹{rentStatus.accumulatedAmount.toLocaleString()}</p>
+                        <p className="text-sm text-glass-muted">Total Balance</p>
+                      </div>
+                      <div className="glass rounded-lg p-4">
+                        <p className="text-2xl font-bold text-orange-600">₹{rentStatus.pendingAmount.toLocaleString()}</p>
+                        <p className="text-sm text-glass-muted">Pending</p>
+                      </div>
+                      <div className="glass rounded-lg p-4">
+                        <p className="text-2xl font-bold text-red-600">₹{rentStatus.overdueAmount.toLocaleString()}</p>
+                        <p className="text-sm text-glass-muted">Overdue</p>
+                      </div>
+                    </div>
 
-              <div className="flex gap-3">
-                <Button className="flex items-center gap-2" onClick={() => setShowRecordPayment(true)}>
-                  <CreditCard size={16} />
-                  Record Payment
-                </Button>
-                <Button 
-                  variant="outline" 
-                  className="flex items-center gap-2" 
-                  onClick={handleOpenMessageModal}
-                  disabled={currentProperty.status === 'vacant'}
-                  title={currentProperty.status === 'vacant' ? 'No tenant to message' : 'Send message to tenant'}
-                >
-                  <Mail size={16} />
-                  Message Tenant
-                </Button>
-              </div>
+                    {/* Monthly Breakdown Table */}
+                    {rentStatus.monthlyBreakdown.length > 0 && (
+                      <div className="mt-6">
+                        <div className="flex items-center justify-between mb-3">
+                          <h4 className="text-md font-semibold text-glass">Monthly Breakdown</h4>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-sm">
+                            <thead>
+                              <tr className="border-b border-gray-200">
+                                <th className="text-left py-2 px-3 text-glass-muted font-medium">Month</th>
+                                <th className="text-right py-2 px-3 text-glass-muted font-medium">Due</th>
+                                <th className="text-right py-2 px-3 text-glass-muted font-medium">Paid</th>
+                                <th className="text-right py-2 px-3 text-glass-muted font-medium">Unpaid</th>
+                                <th className="text-center py-2 px-3 text-glass-muted font-medium">Status</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {rentStatus.monthlyBreakdown.slice(-6).map((month, idx) => {
+                                // Handle both ledger format and calculated format
+                                const displayMonth = (month as any).monthName || month.month;
+                                const dueAmount = (month as any).dueAmount || (month as any).rentDue || 0;
+                                const paidAmount = (month as any).paidAmount || (month as any).rentPaid || 0;
+                                const unpaidAmount = (month as any).unpaidAmount || (month as any).balance || 0;
+                                const key = (month as any).period || `${month.month}-${month.year}`;
+                                
+                                return (
+                                  <tr key={key} className={`border-b border-gray-100`}>
+                                    <td className="py-2 px-3 text-glass">
+                                      <div className="flex flex-col">
+                                        <span className="font-medium">{displayMonth} {month.year}</span>
+                                      </div>
+                                    </td>
+                                    <td className="text-right py-2 px-3 text-glass">₹{dueAmount.toLocaleString()}</td>
+                                    <td className="text-right py-2 px-3 text-green-600 font-medium">₹{paidAmount.toLocaleString()}</td>
+                                    <td className="text-right py-2 px-3 text-red-600 font-medium">₹{unpaidAmount.toLocaleString()}</td>
+                                    <td className="text-center py-2 px-3">
+                                      <span className={`px-2 py-1 rounded-full text-xs font-medium ${
+                                        month.status === 'paid' ? 'bg-green-100 text-green-700' :
+                                        month.status === 'pending' ? 'bg-orange-100 text-orange-600' :
+                                        'bg-red-100 text-red-600'
+                                      }`}>
+                                        {month.status}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                        {rentStatus.monthlyBreakdown.length > 6 && (
+                          <p className="text-xs text-glass-muted mt-2 text-center">
+                            Showing last 6 months. Total: {rentStatus.monthlyBreakdown.length} months
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -1892,17 +2610,38 @@ export const PropertyDetails: React.FC = () => {
             {activeTab === 'tenant' && (
               <div className="space-y-6">
                 {isEditMode ? (
-                  <div className="space-y-6">
-                    <h3 className="text-lg font-semibold text-glass">Edit Tenant Information</h3>
+                  <div className="glass rounded-xl p-6 border-2 border-orange-200">
+                    <div className="flex items-start gap-3 mb-4">
+                      <AlertTriangle className="w-6 h-6 text-orange-600 flex-shrink-0 mt-1" />
+                      <div>
+                        <h3 className="text-lg font-semibold text-glass mb-2">Tenant & Lease Information Cannot Be Edited</h3>
+                        <p className="text-glass-muted mb-4">
+                          To maintain accurate rental history, tenant information and lease details are locked once created. 
+                          One lease represents one tenant's tenure.
+                        </p>
+                        <div className="space-y-3 text-sm text-glass-muted">
+                          <p><strong>To change tenant or rent amount:</strong></p>
+                          <ol className="list-decimal list-inside space-y-1 ml-2">
+                            <li>Use the "End Current Lease" button in the Overview tab</li>
+                            <li>Then use "Add New Lease" to create a new lease with the updated details</li>
+                          </ol>
+                          <p className="mt-3">
+                            💡 <strong>Tip:</strong> This ensures your payment history and rent calculations remain accurate across tenant changes.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                    <h3 className="text-lg font-semibold text-glass mb-3 mt-6">Current Tenant Information (Read-Only)</h3>
                     
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                       <Input
-                        label="Tenant Name"
+                        label="Tenant Name (Read-Only)"
                         type="text"
                         value={editForm.tenantName}
                         onChange={(e) => setEditForm(prev => ({ ...prev, tenantName: e.target.value }))}
                         icon={<User size={18} />}
                         placeholder="Enter tenant name"
+                        disabled={true}
                       />
 
                       <Input
@@ -1938,6 +2677,7 @@ export const PropertyDetails: React.FC = () => {
                             min={0}
                             max={10000000}
                             required
+                            disabled={true}
                           />
 
                           <Input
@@ -1950,6 +2690,7 @@ export const PropertyDetails: React.FC = () => {
                             numericType="monetary"
                             min={0}
                             max={100000000}
+                            disabled={true}
                           />
 
                           <Input
@@ -1962,6 +2703,7 @@ export const PropertyDetails: React.FC = () => {
                             numericType="monetary"
                             min={0}
                             max={100000000}
+                            disabled={true}
                           />
                         </div>
 
@@ -1975,6 +2717,7 @@ export const PropertyDetails: React.FC = () => {
                               value={editForm.leaseStart}
                               onChange={handleEditLeaseStartChange}
                               icon={<Calendar size={18} />}
+                              disabled={true}
                             />
 
                             <div className="space-y-2">
@@ -1982,7 +2725,8 @@ export const PropertyDetails: React.FC = () => {
                               <select
                                 value={`${editForm.leaseDuration.value}-${editForm.leaseDuration.unit}`}
                                 onChange={handleEditLeaseDurationChange}
-                                className="w-full h-11 px-3 rounded-lg glass-input text-glass transition-all duration-200"
+                                className="w-full h-11 px-3 rounded-lg glass-input text-glass transition-all duration-200 opacity-60 cursor-not-allowed"
+                                disabled={true}
                               >
                                 <option value="6-months">6 Months</option>
                                 <option value="11-months">11 Months</option>
@@ -2007,6 +2751,7 @@ export const PropertyDetails: React.FC = () => {
                               value={editForm.leaseEnd}
                               onChange={handleEditLeaseEndChange}
                               icon={<Calendar size={18} />}
+                              disabled={true}
                             />
 
                             {editForm.leaseStart && editForm.leaseEnd && (
@@ -2139,6 +2884,36 @@ export const PropertyDetails: React.FC = () => {
         </div>
       </main>
 
+      {/* Historical Payments Wizard Modal */}
+      {showHistoricalPaymentsWizard && leaseId && property?.leaseStart && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4 overflow-y-auto">
+          <div className="glass-card rounded-2xl p-8 max-w-4xl w-full my-8">
+            <div className="flex items-center justify-between mb-6">
+              <h2 className="text-2xl font-bold text-glass">Historical Payments</h2>
+              <button
+                onClick={() => setShowHistoricalPaymentsWizard(false)}
+                className="p-2 hover:bg-white hover:bg-opacity-10 rounded-lg transition-colors"
+                title="Close"
+              >
+                <X className="w-5 h-5 text-glass" />
+              </button>
+            </div>
+            
+            <HistoricalPaymentsWizard
+              leaseStartDate={property.leaseStart}
+              leaseEndDate={property.leaseEnd}
+              monthlyRent={property.rent || 0}
+              onComplete={(payments) => {
+                handleSubmitHistoricalPayments(payments);
+              }}
+              onSkip={() => {
+                setShowHistoricalPaymentsWizard(false);
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Record Payment Modal */}
       {showRecordPayment && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
@@ -2211,6 +2986,7 @@ export const PropertyDetails: React.FC = () => {
                       <option value="bank_transfer">Bank Transfer</option>
                       <option value="cheque">Cheque</option>
                       <option value="card">Card</option>
+                      <option value="migrated">Migrated (Historical)</option>
                     </select>
                   </div>
 
@@ -2228,6 +3004,52 @@ export const PropertyDetails: React.FC = () => {
                     </select>
                   </div>
                 </div>
+
+                {/* Payment Period Section - Only for Rent payments */}
+                {paymentForm.paymentType === 'Rent' && (
+                  <div className="glass rounded-lg p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="font-medium text-glass">Payment Period</h3>
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={paymentForm.overridePeriod}
+                          onChange={(e) => setPaymentForm(prev => ({ ...prev, overridePeriod: e.target.checked }))}
+                          className="w-4 h-4 rounded border-glass-border bg-glass-light"
+                        />
+                        <span className="text-sm text-glass">Manual Override</span>
+                      </label>
+                    </div>
+                    
+                    {!paymentForm.overridePeriod && (
+                      <p className="text-sm text-glass-muted">
+                        Payment will be auto-allocated based on oldest unpaid period
+                      </p>
+                    )}
+                    
+                    {paymentForm.overridePeriod && (
+                      <Input
+                        label="Payment Period"
+                        type="month"
+                        value={paymentForm.paymentPeriod}
+                        onChange={(e) => setPaymentForm(prev => ({ ...prev, paymentPeriod: e.target.value }))}
+                        placeholder="YYYY-MM"
+                      />
+                    )}
+                    
+                    {paymentForm.paymentPeriod && (
+                      <div className="p-3 glass rounded-lg">
+                        <p className="text-sm text-glass-muted">Will be allocated to:</p>
+                        <p className="text-base font-semibold text-glass">
+                          {new Date(paymentForm.paymentPeriod + '-01').toLocaleDateString('en-US', { 
+                            year: 'numeric', 
+                            month: 'short' 
+                          })}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Payment Type Details - Only show when "Other" is selected */}
                 {paymentForm.paymentType === 'Other' && (
@@ -2556,6 +3378,281 @@ export const PropertyDetails: React.FC = () => {
         </div>
       )}
 
+      {/* End Lease Confirmation Modal */}
+      {showEndLeaseConfirm && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+          <div className="glass-card rounded-xl max-w-md w-full p-6">
+            <div className="flex items-start gap-3 mb-4">
+              <div className="w-10 h-10 glass rounded-lg flex items-center justify-center flex-shrink-0">
+                <AlertTriangle className="w-5 h-5 text-orange-600" />
+              </div>
+              <div>
+                <h3 className="text-lg font-semibold text-glass">End Current Lease</h3>
+                <p className="text-glass-muted">Are you sure you want to end this lease?</p>
+              </div>
+            </div>
+            
+            {dueAmount > 0 && (
+              <div className="bg-orange-50 border border-orange-200 rounded-lg p-4 mb-4">
+                <p className="text-sm text-orange-800">
+                  ⚠️ This property has ₹{dueAmount.toLocaleString()} in unpaid rent.
+                </p>
+              </div>
+            )}
+            
+            <p className="text-glass-muted mb-6">
+              This will mark the lease as inactive and set the property to vacant. The original lease end date will be preserved. This action cannot be undone.
+            </p>
+            
+            <div className="flex gap-3">
+              <Button
+                variant="outline"
+                onClick={() => setShowEndLeaseConfirm(false)}
+                className="flex-1"
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={handleEndLease}
+                loading={loading}
+                className="flex-1 bg-orange-600 hover:bg-orange-700"
+              >
+                End Lease
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Lease Confirmation Modal */}
+      {showDeleteLeaseConfirm && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+          <div className="glass-card rounded-xl max-w-md w-full p-6">
+            <div className="flex items-start gap-3 mb-4">
+              <div className="w-10 h-10 glass rounded-lg flex items-center justify-center flex-shrink-0 bg-red-100">
+                <AlertTriangle className="w-5 h-5 text-red-600" />
+              </div>
+              <div>
+                <h3 className="text-lg font-semibold text-glass">Delete Lease Permanently</h3>
+                <p className="text-glass-muted">This action cannot be undone!</p>
+              </div>
+            </div>
+            
+            <div className="bg-red-50 border border-red-200 rounded-lg p-4 mb-4">
+              <p className="text-sm text-red-800 font-medium mb-2">
+                ⚠️ This will permanently delete:
+              </p>
+              <ul className="text-sm text-red-700 list-disc list-inside space-y-1">
+                <li>This lease record</li>
+                <li>All payment records for this lease</li>
+                <li>All rent ledger entries for this lease</li>
+              </ul>
+            </div>
+            
+            <p className="text-glass-muted mb-6">
+              The property will be set to vacant. If the tenant has no other active leases, they will be marked as inactive.
+            </p>
+            
+            <div className="flex gap-3">
+              <Button
+                variant="outline"
+                onClick={() => setShowDeleteLeaseConfirm(false)}
+                className="flex-1"
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={handleDeleteLease}
+                loading={loading}
+                className="flex-1 bg-red-600 hover:bg-red-700"
+              >
+                Delete Permanently
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add New Lease Modal */}
+      {showAddLeaseForm && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4 overflow-y-auto">
+          <div className="glass-card rounded-xl max-w-2xl w-full p-6 my-8">
+            <div className="flex items-center justify-between mb-6">
+              <h2 className="text-2xl font-bold text-glass">Add New Lease</h2>
+              <button
+                onClick={() => {
+                  setShowAddLeaseForm(false);
+                  setUseExistingTenant(false);
+                  setSelectedTenantId('');
+                }}
+                className="p-2 hover:bg-white hover:bg-opacity-10 rounded-lg transition-colors"
+              >
+                <X className="w-5 h-5 text-glass" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              {/* Tenant Selection Toggle */}
+              <div className="glass rounded-lg p-4 space-y-3">
+                <div className="flex items-center gap-4">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      checked={!useExistingTenant}
+                      onChange={() => {
+                        setUseExistingTenant(false);
+                        setSelectedTenantId('');
+                      }}
+                      className="w-4 h-4 text-green-800 border-gray-300 focus:ring-green-800"
+                    />
+                    <span className="text-glass font-medium">Create New Tenant</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      checked={useExistingTenant}
+                      onChange={() => {
+                        setUseExistingTenant(true);
+                        fetchPastTenants();
+                      }}
+                      className="w-4 h-4 text-green-800 border-gray-300 focus:ring-green-800"
+                    />
+                    <span className="text-glass font-medium">Use Existing Tenant</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Existing Tenant Selector */}
+              {useExistingTenant ? (
+                <div className="space-y-4">
+                  <div>
+                    <label className="block text-sm font-medium text-glass mb-2">Select Tenant *</label>
+                    <select
+                      value={selectedTenantId}
+                      onChange={(e) => {
+                        setSelectedTenantId(e.target.value);
+                        const selected = pastTenants.find(t => t.id === e.target.value);
+                        if (selected) {
+                          setNewLeaseForm(prev => ({
+                            ...prev,
+                            tenantName: selected.name,
+                            tenantPhone: selected.phone,
+                            tenantEmail: selected.email
+                          }));
+                        }
+                      }}
+                      className="w-full h-11 px-3 rounded-lg glass-input text-glass transition-all duration-200"
+                    >
+                      <option value="">-- Select a past tenant --</option>
+                      {pastTenants.map(tenant => (
+                        <option key={tenant.id} value={tenant.id}>
+                          {tenant.name} - {tenant.phone}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {selectedTenantId && (
+                    <div className="glass rounded-lg p-3 text-sm text-glass-muted">
+                      <p><strong>Name:</strong> {newLeaseForm.tenantName}</p>
+                      <p><strong>Phone:</strong> {newLeaseForm.tenantPhone}</p>
+                      <p><strong>Email:</strong> {newLeaseForm.tenantEmail || 'Not provided'}</p>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <Input
+                    label="Tenant Name *"
+                    value={newLeaseForm.tenantName}
+                    onChange={(e) => setNewLeaseForm(prev => ({ ...prev, tenantName: e.target.value }))}
+                    icon={<User size={18} />}
+                  />
+
+                  <div className="grid grid-cols-2 gap-4">
+                    <Input
+                      label="Tenant Phone *"
+                      value={newLeaseForm.tenantPhone}
+                      onChange={(e) => setNewLeaseForm(prev => ({ ...prev, tenantPhone: e.target.value }))}
+                      icon={<Phone size={18} />}
+                    />
+                    <Input
+                      label="Tenant Email"
+                      value={newLeaseForm.tenantEmail}
+                      onChange={(e) => setNewLeaseForm(prev => ({ ...prev, tenantEmail: e.target.value }))}
+                      icon={<Mail size={18} />}
+                    />
+                  </div>
+                </>
+              )}
+
+              <div className="grid grid-cols-2 gap-4">
+                <Input
+                  label="Lease Start Date *"
+                  type="date"
+                  value={newLeaseForm.leaseStart}
+                  onChange={(e) => {
+                    const start = e.target.value;
+                    setNewLeaseForm(prev => ({
+                      ...prev,
+                      leaseStart: start,
+                      leaseEnd: prev.leaseDuration.unit !== 'custom' ? calculateEndDate(start, prev.leaseDuration) : prev.leaseEnd
+                    }));
+                  }}
+                  icon={<Calendar size={18} />}
+                />
+                <Input
+                  label="Lease End Date *"
+                  type="date"
+                  value={newLeaseForm.leaseEnd}
+                  onChange={(e) => setNewLeaseForm(prev => ({ ...prev, leaseEnd: e.target.value }))}
+                  icon={<Calendar size={18} />}
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-4">
+                <Input
+                  label="Monthly Rent *"
+                  type="number"
+                  value={newLeaseForm.rent || ''}
+                  onChange={(e) => setNewLeaseForm(prev => ({ ...prev, rent: parseFloat(e.target.value) || 0 }))}
+                  icon={<IndianRupee size={18} />}
+                />
+                <Input
+                  label="Security Deposit"
+                  type="number"
+                  value={newLeaseForm.securityDeposit || ''}
+                  onChange={(e) => setNewLeaseForm(prev => ({ ...prev, securityDeposit: parseFloat(e.target.value) || 0 }))}
+                  icon={<IndianRupee size={18} />}
+                />
+                <Input
+                  label="Maintenance"
+                  type="number"
+                  value={newLeaseForm.maintenanceCharges || ''}
+                  onChange={(e) => setNewLeaseForm(prev => ({ ...prev, maintenanceCharges: parseFloat(e.target.value) || 0 }))}
+                  icon={<IndianRupee size={18} />}
+                />
+              </div>
+            </div>
+
+            <div className="flex gap-3 mt-6">
+              <Button
+                variant="outline"
+                onClick={() => setShowAddLeaseForm(false)}
+                className="flex-1"
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={handleAddNewLease}
+                loading={loading}
+                className="flex-1"
+              >
+                Add Lease
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Delete Confirmation Modal */}
       {showDeleteConfirm && (
