@@ -2,6 +2,8 @@
  * Utility functions for lease duration calculations and validation
  */
 
+import { parseDateColumn } from './timezoneUtils';
+
 export interface LeaseDuration {
   value: number;
   unit: 'months' | 'years' | 'custom';
@@ -18,7 +20,8 @@ export function calculateEndDate(startDate: string, duration: LeaseDuration): st
     return '';
   }
 
-  const start = new Date(startDate);
+  // Use timezone-safe parsing to avoid day shifts in different timezones
+  const start = parseDateColumn(startDate);
   if (isNaN(start.getTime())) {
     return '';
   }
@@ -54,8 +57,9 @@ export function calculateDurationMonths(startDate: string, endDate: string): num
     return 0;
   }
 
-  const start = new Date(startDate);
-  const end = new Date(endDate);
+  // Use timezone-safe parsing to avoid day shifts in different timezones
+  const start = parseDateColumn(startDate);
+  const end = parseDateColumn(endDate);
 
   if (isNaN(start.getTime()) || isNaN(end.getTime())) {
     return 0;
@@ -89,8 +93,9 @@ export function validateLeaseDates(startDate: string, endDate: string): string {
     return '';
   }
 
-  const start = new Date(startDate);
-  const end = new Date(endDate);
+  // Use timezone-safe parsing to avoid day shifts in different timezones
+  const start = parseDateColumn(startDate);
+  const end = parseDateColumn(endDate);
 
   if (isNaN(start.getTime())) {
     return 'Invalid start date';

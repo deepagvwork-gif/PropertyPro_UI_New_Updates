@@ -1,15 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
-import { ArrowLeft, MapPin, IndianRupee, User, Phone, Mail, Calendar, FileText, Upload, CreditCard, LogOut, HelpCircle, CreditCard as Edit, Trash2, Download, Eye, CheckCircle, AlertTriangle, Clock, X, Send, MessageCircle, Save, AlertCircle, Image as ImageIcon, TrendingUp } from 'lucide-react';
+import { ArrowLeft, MapPin, IndianRupee, User, Phone, Mail, Calendar, FileText, Upload, CreditCard, LogOut, HelpCircle, CreditCard as Edit, Trash2, Download, Eye, CheckCircle, AlertTriangle, Clock, X, Send, MessageCircle, Save, AlertCircle, Image as ImageIcon, TrendingUp, ExternalLink } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { Input } from '../webapp-ui/Input';
 import { Logo } from '../ui/Logo';
 import { useAuth } from '../../hooks/useAuth';
 import { supabase } from '../../lib/supabase';
-import { calculateRentStatus, PropertyWithLease, Payment as RentPayment } from '../../utils/rentCalculations';
-import { getRelativeTime, formatDateDDMMYYYY, fromDateInput, getCurrentISTDateInput } from '../../utils/timezoneUtils';
+import { Payment as RentPayment } from '../../utils/rentCalculations';
+import { getRelativeTime, formatDateDDMMYYYY, fromDateInput, getCurrentISTDateInput, parseDateColumn } from '../../utils/timezoneUtils';
 import { calculateLeaseStatus, getLeaseStatusColor, getLeaseStatusIcon } from '../../utils/leaseStatus';
 import { uploadDocument, fetchPropertyDocuments, softDeleteDocument } from '../../utils/documentUpload';
+import { enhanceDocumentsWithLeaseStatus, DocumentWithLeaseStatus } from '../../utils/documentLeaseStatus';
 import { updatePropertyCountInSettings } from '../../utils/settingsUtils';
 import { ImageWithFallback } from '../ui/ImageWithFallback';
 import { PropertyGallery } from './PropertyGallery';
@@ -27,9 +28,16 @@ import {
 import { usePeriod } from '../../context/PeriodContext';
 import { useAccumulatedRentStatus } from '../../hooks/useAccumulatedRentStatus';
 import { useRentLedger } from '../../hooks/useRentLedger';
+import { getPeriodUnderConsideration, getLeasesForPeriod } from '../../utils/periodLeaseUtils';
 import { HistoricalPaymentsWizard } from './HistoricalPaymentsWizard';
 import { getCurrentUTC } from '../../utils/timezoneUtils';
 import { generateLedgerEntriesForLease, allocatePaymentToLedger } from '../../utils/rentLedger';
+import { ManualAddressInput } from '../address/ManualAddressInput';
+import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
+import { getUserProfile } from '../../utils/settingsUtils';
+import { CountryCodeSelector } from '../webapp-ui/CountryCodeSelector';
+import { validatePhoneWithCountryCode } from '../../utils/validation';
+import { formatPhoneNumber } from '../../utils/countryCodes';
 
 interface Property {
   id: string;
@@ -37,7 +45,9 @@ interface Property {
   address: string;
   rent: number;
   tenant: string;
-  tenantPhone: string;
+  tenantPhone: string; // Legacy field
+  tenantPhoneCountryCode?: number | null;
+  tenantPhoneNumber?: number | null;
   tenantEmail: string;
   status: 'occupied' | 'vacant' | 'maintenance';
   paymentStatus: 'paid' | 'pending' | 'overdue';
@@ -62,6 +72,9 @@ interface PaymentHistory {
   status: 'paid' | 'pending' | 'overdue';
   method: string;
   reference: string;
+  tenant?: string;
+  payment_period?: string | null;
+  paymentType?: string;
 }
 
 interface PaymentForm {
@@ -84,29 +97,33 @@ interface ContactForm {
 
 interface EditPropertyForm {
   name: string;
-  address: string;
+  address: string; // Legacy field
+  // New structured address fields
+  address_line1: string;
+  address_line2: string;
+  city: string;
+  state: string;
+  country: string;
+  postal_code: string;
+  latitude: number | null;
+  longitude: number | null;
+  formatted_address: string;
+  place_id: string;
   rent: number;
   securityDeposit: number;
   maintenanceCharges: number;
   description: string;
   amenities: string[];
   tenantName: string;
-  tenantPhone: string;
+  tenantPhone: string; // Legacy field
+  tenantPhoneCountryCode: number | null;
+  tenantPhoneNumber: number | null;
   tenantEmail: string;
   leaseStart: string;
   leaseEnd: string;
   leaseDuration: LeaseDuration;
 }
 
-interface Document {
-  id: string;
-  name: string;
-  type: string;
-  size: string;
-  url: string;
-  doc_type?: string;
-  uploadDate: string;
-}
 
 const docTypes = [
   { id: 'lease', name: 'Lease Agreement' },
@@ -141,11 +158,13 @@ export const PropertyDetails: React.FC = () => {
   const [showDeleteLeaseConfirm, setShowDeleteLeaseConfirm] = useState(false);
   const [showAddLeaseForm, setShowAddLeaseForm] = useState(false);
   const [useExistingTenant, setUseExistingTenant] = useState(false);
-  const [pastTenants, setPastTenants] = useState<Array<{id: string; name: string; phone: string; email: string}>>([]);
+  const [pastTenants, setPastTenants] = useState<Array<{id: string; name: string; phone: string; phone_country_code?: number | null; phone_number?: number | null; email: string}>>([]);
   const [selectedTenantId, setSelectedTenantId] = useState('');
   const [newLeaseForm, setNewLeaseForm] = useState({
     tenantName: '',
-    tenantPhone: '',
+    tenantPhone: '', // Legacy field
+    tenantPhoneCountryCode: null as number | null,
+    tenantPhoneNumber: null as number | null,
     tenantEmail: '',
     leaseStart: '',
     leaseEnd: '',
@@ -162,12 +181,16 @@ export const PropertyDetails: React.FC = () => {
   const [rentPayments, setRentPayments] = useState<RentPayment[]>([]);
   const [leaseId, setLeaseId] = useState<string>('');
   const [dueAmount, setDueAmount] = useState<number>(0);
-  const [documents, setDocuments] = useState<Document[]>([]);
+  const [documents, setDocuments] = useState<DocumentWithLeaseStatus[]>([]);
   const [messages, setMessages] = useState<any[]>([]);
   const [filteredMessages, setFilteredMessages] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [leaseStatus, setLeaseStatus] = useState<any>(null);
+  
+  // Help dropdown state
+  const [showHelp, setShowHelp] = useState(false);
+  const [userProfile, setUserProfile] = useState<any>(null);
   
   // Prepare data for accumulated rent hook
   const propertiesForRent = property && rawPropertyData?.leases?.find((l: any) => l.is_active) ? [{
@@ -215,17 +238,29 @@ export const PropertyDetails: React.FC = () => {
   const [editForm, setEditForm] = useState<EditPropertyForm>({
     name: '',
     address: '',
+    address_line1: '',
+    address_line2: '',
+    city: '',
+    state: '',
+    country: 'India',
+    postal_code: '',
+    latitude: null,
+    longitude: null,
+    formatted_address: '',
+    place_id: '',
     rent: 0,
     securityDeposit: 0,
     maintenanceCharges: 0,
     description: '',
     amenities: [],
     tenantName: '',
-    tenantPhone: '',
-    tenantEmail: '',
-    leaseStart: '',
-    leaseEnd: '',
-    leaseDuration: { value: 1, unit: 'years' }
+        tenantPhone: '', // Legacy field
+        tenantPhoneCountryCode: null,
+        tenantPhoneNumber: null,
+        tenantEmail: '',
+        leaseStart: '',
+        leaseEnd: '',
+        leaseDuration: { value: 1, unit: 'years' }
   });
   const [originalProperty, setOriginalProperty] = useState<Property | null>(null);
   const [uploadFiles, setUploadFiles] = useState<File[]>([]);
@@ -359,7 +394,10 @@ export const PropertyDetails: React.FC = () => {
         amount: payment.payment_amount,
         status: payment.status === 'completed' ? 'paid' : payment.status as 'pending' | 'overdue',
         method: payment.payment_method,
-        reference: payment.reference || ''
+        reference: payment.reference || '',
+        tenant: payment.leases?.tenants?.name || 'Unknown Tenant',
+        payment_period: payment.payment_period || null,
+        paymentType: payment.payment_type || 'Rent'
       }));
       setPayments(formattedPayments);
 
@@ -407,6 +445,8 @@ export const PropertyDetails: React.FC = () => {
               tenants(
                 name,
                 phone,
+                phone_country_code,
+                phone_number,
                 email
               )
             ),
@@ -453,11 +493,13 @@ export const PropertyDetails: React.FC = () => {
             address: data.address || 'Address not available',
             rent: activeLease?.monthly_rent || 0,
             tenant: activeLease && tenant?.name ? tenant.name : 'Vacant',
-            tenantPhone: activeLease && tenant?.phone ? tenant.phone : '',
+            tenantPhone: activeLease && tenant ? (formatPhoneNumber(tenant.phone_country_code, tenant.phone_number) || tenant.phone || '') : '', // Legacy field
+            tenantPhoneCountryCode: activeLease && tenant?.phone_country_code ? tenant.phone_country_code : null,
+            tenantPhoneNumber: activeLease && tenant?.phone_number ? tenant.phone_number : null,
             tenantEmail: activeLease && tenant?.email ? tenant.email : '',
             status: (data.status as 'occupied' | 'vacant' | 'maintenance') || 'vacant',
             paymentStatus: 'pending' as const, // Will be calculated after payments are loaded
-            leaseStatus: leaseStatus,
+            leaseStatus: calculatedLeaseStatus,  // Use calculated value directly, not state variable
             image: data.property_images && data.property_images.length > 0 ? 
               data.property_images.find((img: any) => img.is_primary)?.image_url || 
               data.property_images[0]?.image_url || 
@@ -486,7 +528,10 @@ export const PropertyDetails: React.FC = () => {
           amount: payment.payment_amount,
           status: payment.status === 'completed' ? 'paid' : payment.status as 'pending' | 'overdue',
           method: payment.payment_method,
-          reference: payment.reference || ''
+          reference: payment.reference || '',
+          tenant: payment.leases?.tenants?.name || 'Unknown Tenant',
+          payment_period: payment.payment_period || null,
+          paymentType: payment.payment_type || 'Rent'
         }));
         setPayments(formattedPayments);
 
@@ -505,16 +550,22 @@ export const PropertyDetails: React.FC = () => {
         // Fetch documents using the new utility
         try {
           const documentsData = await fetchPropertyDocuments(id);
-          const formattedDocuments: Document[] = documentsData.map(doc => ({
+          const formattedDocuments = documentsData.map(doc => ({
             id: doc.id,
             name: doc.name,
             type: doc.doc_type || 'Unknown',
-            size: 'Unknown', // Size not stored in actual table
+            size: doc.file_size ? `${(doc.file_size / 1024).toFixed(1)} KB` : 'Unknown',
             url: doc.url,
             doc_type: doc.doc_type,
-            uploadDate: doc.uploaded_at || ''
+            uploadDate: doc.uploaded_at || '',
+            property_id: doc.property_id,
+            lease_id: doc.lease_id,
+            propertyName: data.name || 'Unknown Property',
+            thumbnail: 'https://images.pexels.com/photos/4386321/pexels-photo-4386321.jpeg?auto=compress&cs=tinysrgb&w=400'
           }));
-          setDocuments(formattedDocuments);
+          // Enhance documents with lease status
+          const enhancedDocuments = await enhanceDocumentsWithLeaseStatus(formattedDocuments, id);
+          setDocuments(enhancedDocuments);
         } catch (docError) {
           console.warn('Error fetching documents:', docError);
           setDocuments([]);
@@ -530,6 +581,35 @@ export const PropertyDetails: React.FC = () => {
 
     fetchProperty();
   }, [id, user?.id]);
+
+  // Fetch user profile
+  useEffect(() => {
+    const fetchUserProfile = async () => {
+      if (user?.id) {
+        try {
+          const profile = await getUserProfile(user.id);
+          setUserProfile(profile);
+        } catch (error) {
+          console.warn('Error fetching user profile:', error);
+        }
+      }
+    };
+    fetchUserProfile();
+  }, [user?.id]);
+
+  // Close help dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (showHelp && !target.closest('.help-dropdown')) {
+        setShowHelp(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showHelp]);
 
   // Fetch property images when property is loaded and sync with property image
   useEffect(() => {
@@ -655,7 +735,55 @@ export const PropertyDetails: React.FC = () => {
   };
 
   // Use real property data or fallback to mock
-  const currentProperty = property;
+  // Calculate period under consideration (selectedPeriod - 1 month)
+  const periodUnderConsideration = React.useMemo(() => {
+    return getPeriodUnderConsideration(selectedPeriod);
+  }, [selectedPeriod]);
+
+  // Compute currentProperty with period-based lease data
+  const currentProperty = React.useMemo(() => {
+    if (!property || !rawPropertyData) return property;
+
+    // Get all leases active during period under consideration
+    const leasesForPeriod = rawPropertyData.leases && rawPropertyData.leases.length > 0 
+      ? getLeasesForPeriod(rawPropertyData.leases, periodUnderConsideration.year, periodUnderConsideration.month)
+      : [];
+    
+    // Get latest lease for rent/security/maintenance (if multiple leases, use latest)
+    const latestLease = leasesForPeriod.length > 0 
+      ? leasesForPeriod[0] // Already sorted with newest first
+      : null;
+    
+    // Fallback to active lease if no leases found for period
+    const activeLease = rawPropertyData.leases?.find((l: any) => l.is_active);
+
+    // Use latest lease data, fallback to active lease, then fallback to property data
+    const displayLease = latestLease || activeLease;
+
+    // Calculate lease status based on display lease (same logic as Dashboard/PropertyList)
+    const calculatedLeaseStatus = displayLease?.end_date ? 
+      calculateLeaseStatus(displayLease.end_date) : 
+      { status: 'active' as const, message: 'No Lease', daysRemaining: 0, priority: 1 };
+    
+    // If lease is inactive, override status (same logic as Dashboard/PropertyList)
+    let leaseStatus = calculatedLeaseStatus;
+    if (latestLease && !latestLease.is_active) {
+      leaseStatus = {
+        status: 'inactive' as const,
+        message: 'Lease Inactive: Ended',
+        daysRemaining: 0,
+        priority: 2
+      };
+    }
+
+    return {
+      ...property,
+      rent: displayLease?.monthly_rent || property.rent,
+      securityDeposit: displayLease?.security_deposit || property.securityDeposit,
+      maintenanceCharges: displayLease?.maintenance_charges || property.maintenanceCharges,
+      leaseStatus: leaseStatus, // Update lease status based on period
+    };
+  }, [property, rawPropertyData, periodUnderConsideration]);
 
   // Show loading state while property data is being fetched
   if (loading) {
@@ -1025,6 +1153,8 @@ export const PropertyDetails: React.FC = () => {
           id, 
           name, 
           phone, 
+          phone_country_code,
+          phone_number,
           email,
           leases!inner(
             property_id
@@ -1037,7 +1167,14 @@ export const PropertyDetails: React.FC = () => {
       
       // Remove duplicates (tenant may have multiple leases on same property)
       const uniqueTenants = Array.from(
-        new Map((data || []).map(t => [t.id, { id: t.id, name: t.name, phone: t.phone, email: t.email }])).values()
+        new Map((data || []).map(t => [t.id, { 
+          id: t.id, 
+          name: t.name, 
+          phone: t.phone, 
+          phone_country_code: t.phone_country_code,
+          phone_number: t.phone_number,
+          email: t.email 
+        }])).values()
       );
       
       setPastTenants(uniqueTenants);
@@ -1051,7 +1188,8 @@ export const PropertyDetails: React.FC = () => {
 
     // Validation for new tenant
     if (!useExistingTenant) {
-      if (!newLeaseForm.tenantName.trim() || !newLeaseForm.tenantPhone.trim() || 
+      const phoneValidation = validatePhoneWithCountryCode(newLeaseForm.tenantPhoneCountryCode, newLeaseForm.tenantPhoneNumber);
+      if (!newLeaseForm.tenantName.trim() || !phoneValidation.isValid || 
           !newLeaseForm.leaseStart || !newLeaseForm.leaseEnd) {
         alert('Please fill in all required fields');
         return;
@@ -1098,7 +1236,9 @@ export const PropertyDetails: React.FC = () => {
           .insert({
             id: tenantId,
             name: newLeaseForm.tenantName,
-            phone: newLeaseForm.tenantPhone,
+            phone: formatPhoneNumber(newLeaseForm.tenantPhoneCountryCode, newLeaseForm.tenantPhoneNumber) || newLeaseForm.tenantPhone || '', // Legacy field
+            phone_country_code: newLeaseForm.tenantPhoneCountryCode,
+            phone_number: newLeaseForm.tenantPhoneNumber,
             email: newLeaseForm.tenantEmail,
             current_property_id: property.id,
             is_active: true
@@ -1133,8 +1273,8 @@ export const PropertyDetails: React.FC = () => {
           property.id,
           tenantId,
           user?.id || '',
-          new Date(newLeaseForm.leaseStart),
-          newLeaseForm.leaseEnd ? new Date(newLeaseForm.leaseEnd) : null,
+          parseDateColumn(newLeaseForm.leaseStart),
+          newLeaseForm.leaseEnd ? parseDateColumn(newLeaseForm.leaseEnd) : null,
           newLeaseForm.rent
         );
         console.log('Ledger entries generated for new lease');
@@ -1154,7 +1294,9 @@ export const PropertyDetails: React.FC = () => {
       // Reset form
       setNewLeaseForm({
         tenantName: '',
-        tenantPhone: '',
+        tenantPhone: '', // Legacy field
+        tenantPhoneCountryCode: null,
+        tenantPhoneNumber: null,
         tenantEmail: '',
         leaseStart: '',
         leaseEnd: '',
@@ -1235,16 +1377,22 @@ export const PropertyDetails: React.FC = () => {
       
       // Refresh documents list
       const documentsData = await fetchPropertyDocuments(property.id);
-      const formattedDocuments: Document[] = documentsData.map(doc => ({
+      const formattedDocuments = documentsData.map(doc => ({
         id: doc.id,
         name: doc.name,
         type: doc.doc_type || 'Unknown',
-        size: 'Unknown', // Size not stored in actual table
+        size: doc.file_size ? `${(doc.file_size / 1024).toFixed(1)} KB` : 'Unknown',
         url: doc.url,
         doc_type: doc.doc_type,
-        uploadDate: doc.uploaded_at || ''
+        uploadDate: doc.uploaded_at || '',
+        property_id: doc.property_id,
+        lease_id: doc.lease_id,
+        propertyName: property.name || 'Unknown Property',
+        thumbnail: 'https://images.pexels.com/photos/4386321/pexels-photo-4386321.jpeg?auto=compress&cs=tinysrgb&w=400'
       }));
-      setDocuments(formattedDocuments);
+      // Enhance documents with lease status
+      const enhancedDocuments = await enhanceDocumentsWithLeaseStatus(formattedDocuments, property.id);
+      setDocuments(enhancedDocuments);
       
       setShowUploadDocument(false);
       setUploadFiles([]);
@@ -1261,7 +1409,7 @@ export const PropertyDetails: React.FC = () => {
   };
 
 
-  const handleEnterEditMode = () => {
+  const handleEnterEditMode = async () => {
     if (!property) return;
     
     // Store original property data for cancel functionality
@@ -1274,17 +1422,36 @@ export const PropertyDetails: React.FC = () => {
       leaseDuration = getDurationFromMonths(months);
     }
     
+    // Fetch full property data including structured address fields
+    const { data: fullPropertyData } = await supabase
+      .from('properties')
+      .select('*')
+      .eq('id', property.id)
+      .single();
+    
     // Populate edit form with current property data
     setEditForm({
       name: property.name,
       address: property.address,
+      address_line1: fullPropertyData?.address_line1 || '',
+      address_line2: fullPropertyData?.address_line2 || '',
+      city: fullPropertyData?.city || '',
+      state: fullPropertyData?.state || '',
+      country: fullPropertyData?.country || 'India',
+      postal_code: fullPropertyData?.postal_code || '',
+      latitude: fullPropertyData?.latitude || null,
+      longitude: fullPropertyData?.longitude || null,
+      formatted_address: fullPropertyData?.formatted_address || '',
+      place_id: fullPropertyData?.place_id || '',
       rent: property.rent,
       securityDeposit: property.securityDeposit,
       maintenanceCharges: property.maintenanceCharges || 0,
       description: property.description,
       amenities: property.amenities || [],
       tenantName: property.tenant || '',
-      tenantPhone: property.tenantPhone || '',
+      tenantPhone: property.tenantPhone || '', // Legacy field
+      tenantPhoneCountryCode: property.tenantPhoneCountryCode || null,
+      tenantPhoneNumber: property.tenantPhoneNumber || null,
       tenantEmail: property.tenantEmail || '',
       leaseStart: property.leaseStart || '',
       leaseEnd: property.leaseEnd || '',
@@ -1348,12 +1515,22 @@ export const PropertyDetails: React.FC = () => {
     
     setLoading(true);
     try {
-      // Update property details
+      // Update property details including structured address
       const { error: propError } = await supabase
         .from('properties')
         .update({
           name: editForm.name,
-          address: editForm.address,
+          address: editForm.formatted_address || editForm.address,
+          address_line1: editForm.address_line1,
+          address_line2: editForm.address_line2,
+          city: editForm.city,
+          state: editForm.state,
+          country: editForm.country,
+          postal_code: editForm.postal_code,
+          latitude: editForm.latitude,
+          longitude: editForm.longitude,
+          formatted_address: editForm.formatted_address,
+          place_id: editForm.place_id,
           description: editForm.description,
           amenities: editForm.amenities.join(',')
         })
@@ -1376,7 +1553,9 @@ export const PropertyDetails: React.FC = () => {
           const { error: tenantError } = await supabase
             .from('tenants')
             .update({
-              phone: editForm.tenantPhone,
+              phone: formatPhoneNumber(editForm.tenantPhoneCountryCode, editForm.tenantPhoneNumber) || editForm.tenantPhone || '', // Legacy field
+              phone_country_code: editForm.tenantPhoneCountryCode,
+              phone_number: editForm.tenantPhoneNumber,
               email: editForm.tenantEmail
             })
             .eq('id', leaseData.tenant_id);
@@ -1436,7 +1615,9 @@ export const PropertyDetails: React.FC = () => {
               .from('tenants')
               .update({
                 name: editForm.tenantName,
-                phone: editForm.tenantPhone,
+                phone: formatPhoneNumber(editForm.tenantPhoneCountryCode, editForm.tenantPhoneNumber) || editForm.tenantPhone || '', // Legacy field
+                phone_country_code: editForm.tenantPhoneCountryCode,
+                phone_number: editForm.tenantPhoneNumber,
                 email: editForm.tenantEmail
               })
               .eq('id', leaseData.tenant_id);
@@ -1468,7 +1649,9 @@ export const PropertyDetails: React.FC = () => {
             .insert({
               id: tenantId,
               name: editForm.tenantName,
-              phone: editForm.tenantPhone,
+              phone: formatPhoneNumber(editForm.tenantPhoneCountryCode, editForm.tenantPhoneNumber) || editForm.tenantPhone || '', // Legacy field
+              phone_country_code: editForm.tenantPhoneCountryCode,
+              phone_number: editForm.tenantPhoneNumber,
               email: editForm.tenantEmail,
               current_property_id: property.id,
             });
@@ -1540,7 +1723,9 @@ export const PropertyDetails: React.FC = () => {
         maintenanceCharges: editForm.maintenanceCharges,
         amenities: editForm.amenities,
         tenant: editForm.tenantName.trim() ? editForm.tenantName : 'Vacant',
-        tenantPhone: editForm.tenantName.trim() ? editForm.tenantPhone : '',
+        tenantPhone: editForm.tenantName.trim() ? (formatPhoneNumber(editForm.tenantPhoneCountryCode, editForm.tenantPhoneNumber) || editForm.tenantPhone || '') : '', // Legacy field
+        tenantPhoneCountryCode: editForm.tenantName.trim() ? editForm.tenantPhoneCountryCode : null,
+        tenantPhoneNumber: editForm.tenantName.trim() ? editForm.tenantPhoneNumber : null,
         tenantEmail: editForm.tenantName.trim() ? editForm.tenantEmail : '',
         leaseStart: editForm.tenantName.trim() ? editForm.leaseStart : '',
         leaseEnd: editForm.tenantName.trim() ? editForm.leaseEnd : '',
@@ -1574,13 +1759,25 @@ export const PropertyDetails: React.FC = () => {
     setEditForm({
       name: '',
       address: '',
+      address_line1: '',
+      address_line2: '',
+      city: '',
+      state: '',
+      country: 'India',
+      postal_code: '',
+      latitude: null,
+      longitude: null,
+      formatted_address: '',
+      place_id: '',
       rent: 0,
       securityDeposit: 0,
       maintenanceCharges: 0,
       description: '',
       amenities: [],
       tenantName: '',
-      tenantPhone: '',
+      tenantPhone: '', // Legacy field
+      tenantPhoneCountryCode: null,
+      tenantPhoneNumber: null,
       tenantEmail: '',
       leaseStart: '',
       leaseEnd: '',
@@ -1737,7 +1934,9 @@ export const PropertyDetails: React.FC = () => {
       setProperty(prev => prev ? {
         ...prev,
         tenant: 'Vacant',
-        tenantPhone: '',
+        tenantPhone: '', // Legacy field
+        tenantPhoneCountryCode: null,
+        tenantPhoneNumber: null,
         tenantEmail: '',
         leaseStart: '',
         leaseEnd: '',
@@ -1777,16 +1976,22 @@ export const PropertyDetails: React.FC = () => {
       // Refresh documents list
       if (property) {
         const documentsData = await fetchPropertyDocuments(property.id);
-        const formattedDocuments: Document[] = documentsData.map(doc => ({
+        const formattedDocuments = documentsData.map(doc => ({
           id: doc.id,
           name: doc.name,
           type: doc.doc_type || 'Unknown',
-          size: 'Unknown',
+          size: doc.file_size ? `${(doc.file_size / 1024).toFixed(1)} KB` : 'Unknown',
           url: doc.url,
           doc_type: doc.doc_type,
-          uploadDate: doc.uploaded_at || ''
+          uploadDate: doc.uploaded_at || '',
+          property_id: doc.property_id,
+          lease_id: doc.lease_id,
+          propertyName: property.name || 'Unknown Property',
+          thumbnail: 'https://images.pexels.com/photos/4386321/pexels-photo-4386321.jpeg?auto=compress&cs=tinysrgb&w=400'
         }));
-        setDocuments(formattedDocuments);
+        // Enhance documents with lease status
+        const enhancedDocuments = await enhanceDocumentsWithLeaseStatus(formattedDocuments, property.id);
+        setDocuments(enhancedDocuments);
       }
       
       alert('Document deleted successfully!');
@@ -1879,13 +2084,84 @@ export const PropertyDetails: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-4">
-
+              {/* User Menu */}
               <div className="flex items-center gap-2">
-                <span className="text-glass hidden sm:block whitespace-nowrap">{user?.name}</span>
+                <span className="text-glass hidden sm:block whitespace-nowrap">{userProfile?.name || user?.name}</span>
                 <div className="flex items-center gap-2">
-                  <Button variant="ghost" size="sm" className="p-2">
-                    <HelpCircle size={16} />
-                  </Button>
+                  <div className="relative help-dropdown">
+                    <Button 
+                      variant="ghost" 
+                      size="sm" 
+                      className="p-2"
+                      onClick={() => setShowHelp(!showHelp)}
+                    >
+                      <HelpCircle size={16} />
+                    </Button>
+                    
+                    {showHelp && (
+                      <div className="absolute right-0 top-12 w-64 glass-card rounded-xl p-4 z-50 shadow-lg">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="font-semibold text-glass">Help & Support</h3>
+                          <button
+                            onClick={() => setShowHelp(false)}
+                            className="p-1 hover:bg-white hover:bg-opacity-20 rounded transition-colors"
+                          >
+                            <X size={16} className="text-glass-muted" />
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('User Guide coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <FileText size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">User Guide</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Contact Support: support@propertypro.com');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Mail size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Contact Support</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('FAQ coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <HelpCircle size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">FAQ</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Video Tutorials coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <ExternalLink size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Video Tutorials</span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -1897,6 +2173,11 @@ export const PropertyDetails: React.FC = () => {
                 </div>
               </div>
             </div>
+          </div>
+          
+          {/* Second Row: Compact Period Selector */}
+          <div className="border-t border-white border-opacity-10 py-3">
+            <CompactPeriodSelector />
           </div>
         </div>
       </header>
@@ -1983,7 +2264,7 @@ export const PropertyDetails: React.FC = () => {
                 </Button>
                 
                 {/* Historical Payments Button - Only show if property has a lease with past months */}
-                {leaseId && property?.leaseStart && new Date(property.leaseStart) < new Date() && (
+                {leaseId && property?.leaseStart && parseDateColumn(property.leaseStart) < new Date() && (
                   <Button 
                     variant="outline"
                     className="flex items-center gap-2 justify-start"
@@ -2063,14 +2344,28 @@ export const PropertyDetails: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <label className="block text-sm font-medium text-glass mb-2">Address</label>
-                        <Input
-                          label=""
-                          type="text"
-                          value={editForm.address}
-                          onChange={(e) => setEditForm(prev => ({ ...prev, address: e.target.value }))}
-                          icon={<MapPin size={18} />}
-                          placeholder="Enter property address"
+                        <ManualAddressInput
+                          value={{
+                            address_line1: editForm.address_line1,
+                            address_line2: editForm.address_line2,
+                            city: editForm.city,
+                            state: editForm.state,
+                            country: editForm.country,
+                            postal_code: editForm.postal_code
+                          }}
+                          onChange={(address) => {
+                            setEditForm(prev => ({
+                              ...prev,
+                              address_line1: address.address_line1 || '',
+                              address_line2: address.address_line2 || '',
+                              city: address.city || '',
+                              state: address.state || '',
+                              country: address.country || 'India',
+                              postal_code: address.postal_code || ''
+                              // Note: Not updating lat/lng/formatted_address/place_id in edit mode
+                              // to avoid unnecessary API calls
+                            }));
+                          }}
                         />
                       </div>
                     </div>
@@ -2097,7 +2392,7 @@ export const PropertyDetails: React.FC = () => {
                         ₹{dueAmount.toLocaleString()}
                       </span>
                     )}
-                    {currentProperty.leaseStatus && currentProperty.leaseStatus.status !== 'active' && (
+                    {currentProperty.leaseStatus && (
                       <span className={`px-3 py-1 rounded-full text-sm font-medium border ${getLeaseStatusColor(currentProperty.leaseStatus.status)}`}>
                         {getLeaseStatusIcon(currentProperty.leaseStatus.status)} {currentProperty.leaseStatus.message}
                       </span>
@@ -2211,6 +2506,7 @@ export const PropertyDetails: React.FC = () => {
                             <thead>
                               <tr className="border-b border-gray-200">
                                 <th className="text-left py-2 px-3 text-glass-muted font-medium">Month</th>
+                                <th className="text-left py-2 px-3 text-glass-muted font-medium">Tenant</th>
                                 <th className="text-right py-2 px-3 text-glass-muted font-medium">Due</th>
                                 <th className="text-right py-2 px-3 text-glass-muted font-medium">Paid</th>
                                 <th className="text-right py-2 px-3 text-glass-muted font-medium">Unpaid</th>
@@ -2218,13 +2514,35 @@ export const PropertyDetails: React.FC = () => {
                               </tr>
                             </thead>
                             <tbody>
-                              {rentStatus.monthlyBreakdown.slice(-6).map((month, idx) => {
+                              {rentStatus.monthlyBreakdown.slice(-6).map((month) => {
                                 // Handle both ledger format and calculated format
                                 const displayMonth = (month as any).monthName || month.month;
                                 const dueAmount = (month as any).dueAmount || (month as any).rentDue || 0;
                                 const paidAmount = (month as any).paidAmount || (month as any).rentPaid || 0;
                                 const unpaidAmount = (month as any).unpaidAmount || (month as any).balance || 0;
                                 const key = (month as any).period || `${month.month}-${month.year}`;
+                                
+                                // Find tenant name for this month's period
+                                // Parse month/year to get period
+                                let tenantName = 'N/A';
+                                if (rawPropertyData?.leases) {
+                                  const monthNum = typeof displayMonth === 'string' 
+                                    ? new Date(`${displayMonth} 1, ${month.year}`).getMonth()
+                                    : parseInt(displayMonth) - 1;
+                                  const leasesForMonth = getLeasesForPeriod(
+                                    rawPropertyData.leases as any[],
+                                    month.year,
+                                    monthNum
+                                  );
+                                  if (leasesForMonth.length > 0) {
+                                    // Use latest lease (first in sorted array)
+                                    const leaseForMonth = leasesForMonth[0] as any;
+                                    tenantName = leaseForMonth.tenants?.name || 'N/A';
+                                    if (!leaseForMonth.is_active) {
+                                      tenantName += ' (inactive)';
+                                    }
+                                  }
+                                }
                                 
                                 return (
                                   <tr key={key} className={`border-b border-gray-100`}>
@@ -2233,6 +2551,7 @@ export const PropertyDetails: React.FC = () => {
                                         <span className="font-medium">{displayMonth} {month.year}</span>
                                       </div>
                                     </td>
+                                    <td className="py-2 px-3 text-glass text-sm">{tenantName}</td>
                                     <td className="text-right py-2 px-3 text-glass">₹{dueAmount.toLocaleString()}</td>
                                     <td className="text-right py-2 px-3 text-green-600 font-medium">₹{paidAmount.toLocaleString()}</td>
                                     <td className="text-right py-2 px-3 text-red-600 font-medium">₹{unpaidAmount.toLocaleString()}</td>
@@ -2364,33 +2683,82 @@ export const PropertyDetails: React.FC = () => {
                     </div>
                   </div>
 
-                  {currentProperty.tenant && currentProperty.tenant !== 'Vacant' && (
-                    <div>
-                      <h3 className="text-lg font-semibold text-glass mb-3">Lease Information</h3>
-                      <div className="space-y-2">
-                        <div className="flex justify-between">
-                          <span className="text-glass-muted">Start Date:</span>
-                          <span className="text-glass">{currentProperty.leaseStart ? formatDateDDMMYYYY(currentProperty.leaseStart) : 'Not set'}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-glass-muted">End Date:</span>
-                          <span className="text-glass">{currentProperty.leaseEnd ? formatDateDDMMYYYY(currentProperty.leaseEnd) : 'Not set'}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-glass-muted">Monthly Rent:</span>
-                          <span className="text-glass">₹{(currentProperty.rent || 0).toLocaleString()}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-glass-muted">Security Deposit:</span>
-                          <span className="text-glass">₹{(currentProperty.securityDeposit || 0).toLocaleString()}</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span className="text-glass-muted">Maintenance Charges:</span>
-                          <span className="text-glass">₹{(currentProperty.maintenanceCharges || 0).toLocaleString()}</span>
+                  {(() => {
+                    // Get all leases active during period under consideration
+                    const leasesForPeriod = rawPropertyData?.leases && rawPropertyData.leases.length > 0 
+                      ? getLeasesForPeriod(rawPropertyData.leases, periodUnderConsideration.year, periodUnderConsideration.month)
+                      : [];
+                    
+                    if (leasesForPeriod.length === 0) {
+                      return null;
+                    }
+                    
+                    return (
+                      <div>
+                        <h3 className="text-lg font-semibold text-glass mb-3">Lease Information</h3>
+                        <div className="space-y-4">
+                          {leasesForPeriod.map((lease: any, index: number) => {
+                            const leaseStatus = lease.end_date 
+                              ? calculateLeaseStatus(lease.end_date) 
+                              : { status: 'active' as const, message: 'Active', daysRemaining: 0, priority: 1 };
+                            
+                            // Override status if lease is inactive
+                            if (!lease.is_active) {
+                              leaseStatus.status = 'inactive';
+                              leaseStatus.message = 'Lease Inactive: Ended';
+                              leaseStatus.priority = 2;
+                            }
+                            
+                            return (
+                              <div key={lease.id || index} className="glass rounded-lg p-4 space-y-2">
+                                {leasesForPeriod.length > 1 && (
+                                  <div className="flex items-center justify-between mb-2">
+                                    <span className="text-sm font-medium text-glass">
+                                      Lease {index + 1} {!lease.is_active && '(Inactive)'}
+                                    </span>
+                                    <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(leaseStatus.status)}`}>
+                                      {getLeaseStatusIcon(leaseStatus.status)} {leaseStatus.message}
+                                    </span>
+                                  </div>
+                                )}
+                                <div className="flex justify-between">
+                                  <span className="text-glass-muted">Tenant:</span>
+                                  <span className="text-glass">{lease.tenants?.name || 'N/A'}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-glass-muted">Start Date:</span>
+                                  <span className="text-glass">{lease.start_date ? formatDateDDMMYYYY(lease.start_date) : 'Not set'}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-glass-muted">End Date:</span>
+                                  <span className="text-glass">{lease.end_date ? formatDateDDMMYYYY(lease.end_date) : 'Not set'}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-glass-muted">Monthly Rent:</span>
+                                  <span className="text-glass">₹{(lease.monthly_rent || 0).toLocaleString()}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-glass-muted">Security Deposit:</span>
+                                  <span className="text-glass">₹{(lease.security_deposit || 0).toLocaleString()}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span className="text-glass-muted">Maintenance Charges:</span>
+                                  <span className="text-glass">₹{(lease.maintenance_charges || 0).toLocaleString()}</span>
+                                </div>
+                                {!lease.is_active && (
+                                  <div className="pt-2 border-t border-gray-200 mt-2">
+                                    <p className="text-xs text-glass-muted">
+                                      This lease is inactive and cannot be edited. Use "Add New Lease" to create a new lease.
+                                    </p>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               </div>
             )}
@@ -2424,33 +2792,83 @@ export const PropertyDetails: React.FC = () => {
                   </Button>
                 </div>
 
-                <div className="space-y-3">
-                  {payments.length === 0 ? (
-                    <div className="text-center py-8 text-glass-muted">
-                      <p>No payment history found</p>
-                    </div>
-                  ) : (
-                    payments.map((payment) => (
-                    <div key={payment.id} className="glass rounded-lg p-4">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                          <div className={`w-10 h-10 rounded-full flex items-center justify-center ${getPaymentStatusColor(payment.status)}`}>
-                            {getPaymentIcon(payment.status)}
-                          </div>
-                          <div>
-                            <p className="font-medium text-glass">₹{payment.amount.toLocaleString()}</p>
-                            <p className="text-sm text-glass-muted">{formatDateDDMMYYYY(payment.date)}</p>
-                          </div>
-                        </div>
-                        
-                        <div className="text-right">
-                          <p className="text-sm text-glass">{payment.method}</p>
-                          <p className="text-xs text-glass-muted">{payment.reference}</p>
-                        </div>
-                      </div>
-                    </div>
-                    ))
-                  )}
+                {/* Payment History Table */}
+                <div className="glass-card rounded-xl overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full">
+                      <thead className="border-b border-white border-opacity-20">
+                        <tr>
+                          <th className="text-left p-4 text-sm font-medium text-glass">Date</th>
+                          <th className="text-left p-4 text-sm font-medium text-glass">Amount</th>
+                          <th className="text-left p-4 text-sm font-medium text-glass">Type</th>
+                          <th className="text-left p-4 text-sm font-medium text-glass">Paid For</th>
+                          <th className="text-left p-4 text-sm font-medium text-glass">Tenant</th>
+                          <th className="text-left p-4 text-sm font-medium text-glass">Method</th>
+                          <th className="text-left p-4 text-sm font-medium text-glass">Reference</th>
+                          <th className="text-left p-4 text-sm font-medium text-glass">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {payments.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="p-8 text-center text-glass-muted">
+                              No payment history found
+                            </td>
+                          </tr>
+                        ) : (
+                          payments.map((payment) => (
+                            <tr key={payment.id} className="border-b border-white border-opacity-10 hover:bg-white hover:bg-opacity-5">
+                              <td className="p-4 text-sm text-glass">
+                                {formatDateDDMMYYYY(payment.date)}
+                              </td>
+                              <td className="p-4 text-sm text-glass font-medium">
+                                ₹{payment.amount.toLocaleString()}
+                              </td>
+                              <td className="p-4 text-sm text-glass">
+                                {payment.paymentType || 'Rent'}
+                              </td>
+                              <td className="p-4 text-sm text-glass">
+                                {payment.payment_period ? (() => {
+                                  // Format payment_period (YYYY-MM-DD or YYYY-MM) to readable format
+                                  const period = payment.payment_period;
+                                  try {
+                                    const date = new Date(period);
+                                    if (!isNaN(date.getTime())) {
+                                      return date.toLocaleDateString('en-US', { year: 'numeric', month: 'short' });
+                                    }
+                                    // Try parsing as YYYY-MM format
+                                    if (period.match(/^\d{4}-\d{2}$/)) {
+                                      const [year, month] = period.split('-');
+                                      const monthDate = new Date(parseInt(year), parseInt(month) - 1, 1);
+                                      return monthDate.toLocaleDateString('en-US', { year: 'numeric', month: 'short' });
+                                    }
+                                    return period;
+                                  } catch {
+                                    return period;
+                                  }
+                                })() : 'N/A'}
+                              </td>
+                              <td className="p-4 text-sm text-glass">
+                                {payment.tenant || 'Unknown Tenant'}
+                              </td>
+                              <td className="p-4 text-sm text-glass">
+                                {payment.method}
+                              </td>
+                              <td className="p-4 text-sm text-glass-muted">
+                                {payment.reference}
+                              </td>
+                              <td className="p-4">
+                                <span className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-medium ${getPaymentStatusColor(payment.status)}`}>
+                                  {getPaymentIcon(payment.status)}
+                                  {payment.status}
+                                </span>
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               </div>
             )}
@@ -2524,10 +2942,10 @@ export const PropertyDetails: React.FC = () => {
                         {document.type} • {document.size}
                       </p>
                       {/* Lease Status Alert for Lease Agreements */}
-                      {document.doc_type === 'lease' && leaseStatus && leaseStatus.status !== 'active' && (
+                      {document.doc_type === 'lease' && document.leaseStatus && (
                         <div className="mb-2">
-                          <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(leaseStatus.status)}`}>
-                            {getLeaseStatusIcon(leaseStatus.status)} {leaseStatus.message}
+                          <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(document.leaseStatus.status)}`}>
+                            {getLeaseStatusIcon(document.leaseStatus.status)} {document.leaseStatus.message}
                           </span>
                         </div>
                       )}
@@ -2644,14 +3062,36 @@ export const PropertyDetails: React.FC = () => {
                         disabled={true}
                       />
 
-                      <Input
-                        label="Tenant Phone"
-                        type="tel"
-                        value={editForm.tenantPhone}
-                        onChange={(e) => setEditForm(prev => ({ ...prev, tenantPhone: e.target.value }))}
-                        icon={<Phone size={18} />}
-                        placeholder="Enter phone number"
-                      />
+                      <div className="space-y-2">
+                        <label className="block text-sm font-medium text-glass">Tenant Phone</label>
+                        <div className="grid grid-cols-[140px_1fr] gap-3 items-start">
+                          <CountryCodeSelector
+                            value={editForm.tenantPhoneCountryCode}
+                            onChange={(code) => {
+                              setEditForm(prev => ({ 
+                                ...prev, 
+                                tenantPhoneCountryCode: code,
+                                tenantPhone: formatPhoneNumber(code, prev.tenantPhoneNumber) || '' // Legacy field
+                              }));
+                            }}
+                          />
+                          <Input
+                            label=""
+                            type="tel"
+                            value={editForm.tenantPhoneNumber?.toString() || ''}
+                            onChange={(e) => {
+                              const value = e.target.value.replace(/\D/g, ''); // Only digits
+                              setEditForm(prev => ({ 
+                                ...prev, 
+                                tenantPhoneNumber: value ? parseInt(value, 10) : null,
+                                tenantPhone: formatPhoneNumber(prev.tenantPhoneCountryCode, value ? parseInt(value, 10) : null) || '' // Legacy field
+                              }));
+                            }}
+                            icon={<Phone size={18} />}
+                            placeholder="9876543210"
+                          />
+                        </div>
+                      </div>
                     </div>
 
                     <Input
@@ -2785,7 +3225,7 @@ export const PropertyDetails: React.FC = () => {
                                 <div className="bg-green-50 border border-green-200 rounded-lg p-3 flex items-start gap-2">
                                   <CheckCircle className="w-5 h-5 text-green-600 flex-shrink-0 mt-0.5" />
                                   <p className="text-sm text-green-600">
-                                    Lease period: {new Date(editForm.leaseStart).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })} to {new Date(editForm.leaseEnd).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
+                                    Lease period: {parseDateColumn(editForm.leaseStart).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })} to {parseDateColumn(editForm.leaseEnd).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
                                   </p>
                                 </div>
                               )}
@@ -2804,80 +3244,108 @@ export const PropertyDetails: React.FC = () => {
                       </div>
                     </div>
                   </div>
-                ) : currentProperty.tenant && currentProperty.tenant !== 'Vacant' ? (
-                  <>
-                    <div className="flex items-center justify-between">
+                ) : (() => {
+                  // Get all leases active during period under consideration
+                  const leasesForPeriod = rawPropertyData?.leases && rawPropertyData.leases.length > 0 
+                    ? getLeasesForPeriod(rawPropertyData.leases, periodUnderConsideration.year, periodUnderConsideration.month)
+                    : [];
+                  
+                  if (leasesForPeriod.length === 0) {
+                    return (
+                      <div className="text-center py-12">
+                        <div className="w-16 h-16 glass rounded-full flex items-center justify-center mx-auto mb-4">
+                          <User size={24} className="text-glass-muted" />
+                        </div>
+                        <h3 className="text-lg font-semibold text-glass mb-2">No Tenant Assigned</h3>
+                        <p className="text-glass-muted mb-4">This property is currently vacant</p>
+                        <Button>Find Tenant</Button>
+                      </div>
+                    );
+                  }
+                  
+                  return (
+                    <div className="space-y-4">
                       <h3 className="text-lg font-semibold text-glass">Tenant Information</h3>
-                      <div className="flex gap-2">
-                        <Button variant="outline" className="flex items-center gap-2" onClick={handleOpenMessageModal}>
-                          <Mail size={16} />
-                          Message
-                        </Button>
-                        <Button 
-                          variant="outline" 
-                          className="flex items-center gap-2 text-red-600 hover:text-red-700 hover:bg-red-100" 
-                          onClick={() => setShowDeleteTenantConfirm(true)}
-                        >
-                          <Trash2 size={16} />
-                          Remove Tenant
-                        </Button>
-                      </div>
-                    </div>
-
-                    <div className="glass rounded-lg p-6">
-                      <div className="flex items-center gap-4 mb-6">
-                        <div className="w-16 h-16 glass rounded-full flex items-center justify-center">
-                          <User size={24} className="text-glass" />
-                        </div>
-                        <div>
-                          <h4 className="text-xl font-semibold text-glass">{currentProperty.tenant}</h4>
-                          <p className="text-glass-muted">Current Tenant</p>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                        <div>
-                          <h5 className="font-medium text-glass mb-3">Contact Information</h5>
-                          <div className="space-y-2">
-                            <div className="flex items-center gap-2">
-                              <Phone size={16} className="text-glass-muted" />
-                              <span className="text-glass">{currentProperty.tenantPhone}</span>
+                      {leasesForPeriod.map((lease: any, index: number) => {
+                        const tenant = lease.tenants;
+                        if (!tenant) return null;
+                        
+                        const isActive = lease.is_active;
+                        
+                        return (
+                          <div key={lease.id || index} className="glass rounded-lg p-6">
+                            <div className="flex items-center justify-between mb-4">
+                              <div className="flex items-center gap-4">
+                                <div className="w-16 h-16 glass rounded-full flex items-center justify-center">
+                                  <User size={24} className="text-glass" />
+                                </div>
+                                <div>
+                                  <div className="flex items-center gap-2">
+                                    <h4 className="text-xl font-semibold text-glass">{tenant.name}</h4>
+                                    {!isActive && (
+                                      <span className="px-2 py-1 rounded-full text-xs font-medium bg-gray-200 text-gray-700">
+                                        Inactive
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-glass-muted">{isActive ? 'Active Tenant' : 'Inactive Tenant'}</p>
+                                </div>
+                              </div>
+                              {isActive && (
+                                <div className="flex gap-2">
+                                  <Button variant="outline" className="flex items-center gap-2" onClick={handleOpenMessageModal}>
+                                    <Mail size={16} />
+                                    Message
+                                  </Button>
+                                  <Button 
+                                    variant="outline" 
+                                    className="flex items-center gap-2 text-red-600 hover:text-red-700 hover:bg-red-100" 
+                                    onClick={() => setShowDeleteTenantConfirm(true)}
+                                  >
+                                    <Trash2 size={16} />
+                                    Remove Tenant
+                                  </Button>
+                                </div>
+                              )}
                             </div>
-                            <div className="flex items-center gap-2">
-                              <Mail size={16} className="text-glass-muted" />
-                              <span className="text-glass">{currentProperty.tenantEmail}</span>
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                              <div>
+                                <h5 className="font-medium text-glass mb-3">Contact Information</h5>
+                                <div className="space-y-2">
+                                  <div className="flex items-center gap-2">
+                                    <Phone size={16} className="text-glass-muted" />
+                                    <span className="text-glass">{formatPhoneNumber(tenant.phone_country_code, tenant.phone_number) || tenant.phone || 'N/A'}</span>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <Mail size={16} className="text-glass-muted" />
+                                    <span className="text-glass">{tenant.email || 'N/A'}</span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div>
+                                <h5 className="font-medium text-glass mb-3">Lease Details</h5>
+                                <div className="space-y-2">
+                                  <div className="flex items-center gap-2">
+                                    <Calendar size={16} className="text-glass-muted" />
+                                    <span className="text-glass">
+                                      {lease.start_date ? formatDateDDMMYYYY(lease.start_date) : 'Not set'} - {lease.end_date ? formatDateDDMMYYYY(lease.end_date) : 'Not set'}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <IndianRupee size={16} className="text-glass-muted" />
+                                    <span className="text-glass">₹{(lease.monthly_rent || 0).toLocaleString()}/month</span>
+                                  </div>
+                                </div>
+                              </div>
                             </div>
                           </div>
-                        </div>
-
-                        <div>
-                          <h5 className="font-medium text-glass mb-3">Lease Details</h5>
-                          <div className="space-y-2">
-                            <div className="flex items-center gap-2">
-                              <Calendar size={16} className="text-glass-muted" />
-                              <span className="text-glass">
-                                {currentProperty.leaseStart ? formatDateDDMMYYYY(currentProperty.leaseStart) : 'Not set'} - {currentProperty.leaseEnd ? formatDateDDMMYYYY(currentProperty.leaseEnd) : 'Not set'}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <IndianRupee size={16} className="text-glass-muted" />
-                              <span className="text-glass">₹{(currentProperty.rent || 0).toLocaleString()}/month</span>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
+                        );
+                      })}
                     </div>
-                  </>
-                ) : (
-                  <div className="text-center py-12">
-                    <div className="w-16 h-16 glass rounded-full flex items-center justify-center mx-auto mb-4">
-                      <User size={24} className="text-glass-muted" />
-                    </div>
-                    <h3 className="text-lg font-semibold text-glass mb-2">No Tenant Assigned</h3>
-                    <p className="text-glass-muted mb-4">This property is currently vacant</p>
-                    <Button>Find Tenant</Button>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -3139,7 +3607,7 @@ export const PropertyDetails: React.FC = () => {
                     </div>
                     <div>
                       <p className="text-glass-muted">Phone:</p>
-                      <p className="text-glass font-medium">{currentProperty.tenantPhone}</p>
+                      <p className="text-glass font-medium">{formatPhoneNumber(currentProperty.tenantPhoneCountryCode ?? null, currentProperty.tenantPhoneNumber ?? null) || currentProperty.tenantPhone || 'N/A'}</p>
                     </div>
                     <div className="md:col-span-2">
                       <p className="text-glass-muted">Email:</p>
@@ -3536,7 +4004,9 @@ export const PropertyDetails: React.FC = () => {
                           setNewLeaseForm(prev => ({
                             ...prev,
                             tenantName: selected.name,
-                            tenantPhone: selected.phone,
+                            tenantPhone: formatPhoneNumber(selected.phone_country_code ?? null, selected.phone_number ?? null) || selected.phone || '', // Legacy field
+                            tenantPhoneCountryCode: selected.phone_country_code ?? null,
+                            tenantPhoneNumber: selected.phone_number ?? null,
                             tenantEmail: selected.email
                           }));
                         }
@@ -3546,7 +4016,7 @@ export const PropertyDetails: React.FC = () => {
                       <option value="">-- Select a past tenant --</option>
                       {pastTenants.map(tenant => (
                         <option key={tenant.id} value={tenant.id}>
-                          {tenant.name} - {tenant.phone}
+                          {tenant.name} - {formatPhoneNumber(tenant.phone_country_code ?? null, tenant.phone_number ?? null) || tenant.phone || 'N/A'}
                         </option>
                       ))}
                     </select>
@@ -3554,7 +4024,7 @@ export const PropertyDetails: React.FC = () => {
                   {selectedTenantId && (
                     <div className="glass rounded-lg p-3 text-sm text-glass-muted">
                       <p><strong>Name:</strong> {newLeaseForm.tenantName}</p>
-                      <p><strong>Phone:</strong> {newLeaseForm.tenantPhone}</p>
+                      <p><strong>Phone:</strong> {formatPhoneNumber(newLeaseForm.tenantPhoneCountryCode, newLeaseForm.tenantPhoneNumber) || newLeaseForm.tenantPhone || 'N/A'}</p>
                       <p><strong>Email:</strong> {newLeaseForm.tenantEmail || 'Not provided'}</p>
                     </div>
                   )}
@@ -3569,12 +4039,36 @@ export const PropertyDetails: React.FC = () => {
                   />
 
                   <div className="grid grid-cols-2 gap-4">
-                    <Input
-                      label="Tenant Phone *"
-                      value={newLeaseForm.tenantPhone}
-                      onChange={(e) => setNewLeaseForm(prev => ({ ...prev, tenantPhone: e.target.value }))}
-                      icon={<Phone size={18} />}
-                    />
+                    <div className="space-y-2">
+                      <label className="block text-sm font-medium text-glass">Tenant Phone *</label>
+                      <div className="grid grid-cols-[140px_1fr] gap-3 items-start">
+                        <CountryCodeSelector
+                          value={newLeaseForm.tenantPhoneCountryCode}
+                          onChange={(code) => {
+                            setNewLeaseForm(prev => ({ 
+                              ...prev, 
+                              tenantPhoneCountryCode: code,
+                              tenantPhone: formatPhoneNumber(code, prev.tenantPhoneNumber) || '' // Legacy field
+                            }));
+                          }}
+                        />
+                        <Input
+                          label=""
+                          type="tel"
+                          value={newLeaseForm.tenantPhoneNumber?.toString() || ''}
+                          onChange={(e) => {
+                            const value = e.target.value.replace(/\D/g, ''); // Only digits
+                            setNewLeaseForm(prev => ({ 
+                              ...prev, 
+                              tenantPhoneNumber: value ? parseInt(value, 10) : null,
+                              tenantPhone: formatPhoneNumber(prev.tenantPhoneCountryCode, value ? parseInt(value, 10) : null) || '' // Legacy field
+                            }));
+                          }}
+                          icon={<Phone size={18} />}
+                          placeholder="9876543210"
+                        />
+                      </div>
+                    </div>
                     <Input
                       label="Tenant Email"
                       value={newLeaseForm.tenantEmail}

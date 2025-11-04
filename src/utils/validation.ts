@@ -10,6 +10,177 @@ export const validatePhone = (phone: string): boolean => {
   return phoneRegex.test(phone.replace(/\s/g, ''));
 };
 
+/**
+ * Validate country code (1-999)
+ */
+export const validateCountryCode = (code: number | null): boolean => {
+  if (code === null || code === undefined) {
+    return false;
+  }
+  return code >= 1 && code <= 999;
+};
+
+/**
+ * Country-specific phone number validation rules
+ */
+interface PhoneValidationRule {
+  minLength: number;
+  maxLength: number;
+  pattern?: RegExp;
+  description?: string;
+}
+
+const COUNTRY_PHONE_RULES: Record<number, PhoneValidationRule> = {
+  // India (91): 10 digits for mobile
+  91: { minLength: 10, maxLength: 10, pattern: /^\d{10}$/, description: '10 digits (mobile)' },
+  
+  // United States / Canada (1): 10 digits
+  1: { minLength: 10, maxLength: 10, pattern: /^\d{10}$/, description: '10 digits' },
+  
+  // United Kingdom (44): 10-11 digits
+  44: { minLength: 10, maxLength: 11, pattern: /^\d{10,11}$/, description: '10-11 digits' },
+  
+  // Australia (61): 9 digits
+  61: { minLength: 9, maxLength: 9, pattern: /^\d{9}$/, description: '9 digits' },
+  
+  // Germany (49): 10-11 digits
+  49: { minLength: 10, maxLength: 11, pattern: /^\d{10,11}$/, description: '10-11 digits' },
+  
+  // China (86): 11 digits
+  86: { minLength: 11, maxLength: 11, pattern: /^\d{11}$/, description: '11 digits' },
+  
+  // Japan (81): 10-11 digits
+  81: { minLength: 10, maxLength: 11, pattern: /^\d{10,11}$/, description: '10-11 digits' },
+  
+  // Brazil (55): 10-11 digits
+  55: { minLength: 10, maxLength: 11, pattern: /^\d{10,11}$/, description: '10-11 digits' },
+  
+  // Russia / Kazakhstan (7): 10 digits
+  7: { minLength: 10, maxLength: 10, pattern: /^\d{10}$/, description: '10 digits' },
+  
+  // South Korea (82): 9-11 digits
+  82: { minLength: 9, maxLength: 11, pattern: /^\d{9,11}$/, description: '9-11 digits' },
+  
+  // France (33): 9 digits
+  33: { minLength: 9, maxLength: 9, pattern: /^\d{9}$/, description: '9 digits' },
+  
+  // Italy (39): 9-10 digits
+  39: { minLength: 9, maxLength: 10, pattern: /^\d{9,10}$/, description: '9-10 digits' },
+  
+  // Spain (34): 9 digits
+  34: { minLength: 9, maxLength: 9, pattern: /^\d{9}$/, description: '9 digits' },
+  
+  // Netherlands (31): 9 digits
+  31: { minLength: 9, maxLength: 9, pattern: /^\d{9}$/, description: '9 digits' },
+  
+  // UAE (971): 9 digits
+  971: { minLength: 9, maxLength: 9, pattern: /^\d{9}$/, description: '9 digits' },
+  
+  // Singapore (65): 8 digits
+  65: { minLength: 8, maxLength: 8, pattern: /^\d{8}$/, description: '8 digits' },
+  
+  // Pakistan (92): 10 digits
+  92: { minLength: 10, maxLength: 10, pattern: /^\d{10}$/, description: '10 digits' },
+  
+  // Bangladesh (880): 10 digits
+  880: { minLength: 10, maxLength: 10, pattern: /^\d{10}$/, description: '10 digits' },
+};
+
+/**
+ * Validate phone number based on country code
+ * @param phoneNumber - Phone number as integer or string
+ * @param countryCode - Country code (e.g., 91 for India)
+ * @returns Validation result with error message if invalid
+ */
+export interface PhoneValidationResult {
+  isValid: boolean;
+  error?: string;
+}
+
+export const validatePhoneNumber = (
+  phoneNumber: number | string | null,
+  countryCode: number | null
+): PhoneValidationResult => {
+  // Check if country code is provided
+  if (!countryCode || !validateCountryCode(countryCode)) {
+    return {
+      isValid: false,
+      error: 'Please select a valid country code'
+    };
+  }
+
+  // Check if phone number is provided
+  if (phoneNumber === null || phoneNumber === undefined || phoneNumber === '') {
+    return {
+      isValid: false,
+      error: 'Phone number is required'
+    };
+  }
+
+  // Convert to string for validation
+  const phoneStr = phoneNumber.toString().replace(/\D/g, ''); // Remove non-digits
+
+  // Check if it's all digits
+  if (!/^\d+$/.test(phoneStr)) {
+    return {
+      isValid: false,
+      error: 'Phone number must contain only digits'
+    };
+  }
+
+  // Get country-specific rule or use general validation
+  const rule = COUNTRY_PHONE_RULES[countryCode];
+
+  if (rule) {
+    // Country-specific validation
+    const phoneLength = phoneStr.length;
+    
+    if (phoneLength < rule.minLength || phoneLength > rule.maxLength) {
+      return {
+        isValid: false,
+        error: `Phone number must be ${rule.minLength}-${rule.maxLength} digits for this country`
+      };
+    }
+
+    if (rule.pattern && !rule.pattern.test(phoneStr)) {
+      return {
+        isValid: false,
+        error: `Invalid phone number format. ${rule.description || 'Please check the number'}`
+      };
+    }
+  } else {
+    // General validation for unknown countries (7-15 digits)
+    const phoneLength = phoneStr.length;
+    if (phoneLength < 7 || phoneLength > 15) {
+      return {
+        isValid: false,
+        error: 'Phone number must be between 7 and 15 digits'
+      };
+    }
+  }
+
+  return { isValid: true };
+};
+
+/**
+ * Combined validation for country code and phone number
+ */
+export const validatePhoneWithCountryCode = (
+  countryCode: number | null,
+  phoneNumber: number | string | null
+): PhoneValidationResult => {
+  // Validate country code
+  if (!validateCountryCode(countryCode)) {
+    return {
+      isValid: false,
+      error: 'Please select a valid country code'
+    };
+  }
+
+  // Validate phone number
+  return validatePhoneNumber(phoneNumber, countryCode);
+};
+
 export const validatePassword = (password: string): PasswordStrength => {
   const feedback: string[] = [];
   let score = 0;

@@ -1,0 +1,24 @@
+QUICK FIX - Two Issues:
+
+1. CONTROLLED INPUT WARNING - FIXED
+   ✅ Code updated to ensure value is always a string
+
+2. LEGACY API ERROR - NEEDS ACTION
+   ⚠️ Error: "You're calling a legacy API, which is not enabled"
+   
+   SOLUTION: Enable the OLD "Places API" in Google Cloud Console
+   
+   Steps:
+   1. Go to: https://console.cloud.google.com/
+   2. APIs & Services → Library
+   3. Search: "Places API" (NOT "Places API New")
+   4. Click on "Places API" (Google Places API Web Service)
+   5. Click "ENABLE"
+   6. Wait 2 minutes
+   7. Refresh your app
+   
+   Why: The JavaScript Autocomplete class requires the OLD Places API,
+   even though you have Places API (New) enabled. They work together.
+
+After enabling, the error will disappear and autocomplete will work!
+

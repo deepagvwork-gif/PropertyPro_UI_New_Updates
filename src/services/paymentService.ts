@@ -175,7 +175,10 @@ export class PaymentService {
           leases!inner(
             id,
             property_id,
-            is_active
+            is_active,
+            tenants(
+              name
+            )
           )
         `)
         .eq('leases.property_id', propertyId)

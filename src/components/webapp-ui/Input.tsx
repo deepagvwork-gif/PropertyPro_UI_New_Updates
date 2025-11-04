@@ -126,16 +126,19 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
 
     const displayError = error || internalError;
     const isNumeric = numericType && props.type === 'number';
+    const hasLabel = label && label.trim() !== '';
 
     return (
-      <div className="space-y-2">
-        <label className="block text-sm font-medium text-glass">
-          {label}
-          {required && <span className="text-red-400 ml-1">*</span>}
-        </label>
+      <div className={hasLabel ? "space-y-2" : ""}>
+        {hasLabel && (
+          <label className="block text-sm font-medium text-glass">
+            {label}
+            {required && <span className="text-red-400 ml-1">*</span>}
+          </label>
+        )}
         <div className="relative">
           {icon && (
-            <div className="absolute left-3 top-1/2 transform -translate-y-1/2 text-glass-muted">
+            <div className="absolute left-3 top-1/2 transform -translate-y-1/2 text-glass-muted z-10">
               {icon}
             </div>
           )}
@@ -158,7 +161,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
           />
         </div>
         {displayError && (
-          <p className="text-sm text-red-600 flex items-center gap-1">
+          <p className="text-sm text-red-600 flex items-center gap-1 mt-1">
             <svg className="w-4 h-4 text-red-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
               <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7 4a1 1 0 11-2 0 1 1 0 012 0zm-1-9a1 1 0 00-1 1v4a1 1 0 102 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
             </svg>
@@ -166,7 +169,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
           </p>
         )}
         {isNumeric && !displayError && inputValue && (
-          <p className="text-xs text-green-600 flex items-center gap-1">
+          <p className="text-xs text-green-600 flex items-center gap-1 mt-1">
             <svg className="w-3 h-3 text-green-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
               <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
             </svg>

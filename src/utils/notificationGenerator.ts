@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { parseDateColumn } from './timezoneUtils';
 
 /**
  * Utility class for generating daily notifications
@@ -95,7 +96,8 @@ export class NotificationGenerator {
         for (const lease of property.leases) {
           if (!lease.is_active || !lease.end_date) continue;
 
-          const endDate = new Date(lease.end_date);
+          // Use timezone-safe parsing to avoid day shifts in different timezones
+          const endDate = parseDateColumn(lease.end_date);
           const daysUntilExpiry = Math.ceil((endDate.getTime() - currentDate.getTime()) / (1000 * 60 * 60 * 24));
 
           // Generate lease expiry notification (15 days before)

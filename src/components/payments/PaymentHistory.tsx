@@ -17,7 +17,10 @@ import {
   FileText,
   TrendingUp,
   TrendingDown,
-  RotateCcw
+  RotateCcw,
+  Mail,
+  ExternalLink,
+  X
 } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { Input } from '../webapp-ui/Input';
@@ -32,6 +35,7 @@ import { usePeriod } from '../../context/PeriodContext';
 import { useAccumulatedRentStatus } from '../../hooks/useAccumulatedRentStatus';
 import { usePropertiesRentLedger } from '../../hooks/usePropertiesRentLedger';
 import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
+import { getUserProfile } from '../../utils/settingsUtils';
 
 interface Payment {
   id: string;
@@ -45,6 +49,7 @@ interface Payment {
   notes?: string;
   paymentType?: string;
   paymentTypeDetails?: string;
+  payment_period?: string | null;
   created_at?: string;
   updated_at?: string;
   original_payment_id?: string;
@@ -95,6 +100,8 @@ export const PaymentHistory: React.FC = () => {
   const [reversingPayment, setReversingPayment] = useState<string | null>(null);
   const [showReverseConfirm, setShowReverseConfirm] = useState<string | null>(null);
   const itemsPerPage = 10;
+  const [showHelp, setShowHelp] = useState(false);
+  const [userProfile, setUserProfile] = useState<any>(null);
   
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -127,6 +134,35 @@ export const PaymentHistory: React.FC = () => {
     await logout();
     navigate('/auth/login');
   };
+
+  // Fetch user profile
+  useEffect(() => {
+    const fetchUserProfile = async () => {
+      if (user?.id) {
+        try {
+          const profile = await getUserProfile(user.id);
+          setUserProfile(profile);
+        } catch (error) {
+          console.warn('Error fetching user profile:', error);
+        }
+      }
+    };
+    fetchUserProfile();
+  }, [user?.id]);
+
+  // Close help dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (showHelp && !target.closest('.help-dropdown')) {
+        setShowHelp(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showHelp]);
 
   const handleReversePayment = async (paymentId: string) => {
     try {
@@ -262,6 +298,7 @@ export const PaymentHistory: React.FC = () => {
           original_payment_id: payment.original_payment_id,
           is_reconciled: payment.is_reconciled || false,
           reconciliation_status: payment.is_reconciled ? 'reconciled' : 'unreconciled',
+          payment_period: payment.payment_period || null,
           // Keep database fields for compatibility
           payment_amount: payment.payment_amount,
           payment_date: payment.payment_date,
@@ -447,11 +484,82 @@ export const PaymentHistory: React.FC = () => {
               <NotificationBell />
 
               <div className="flex items-center gap-2">
-                <span className="text-glass hidden sm:block whitespace-nowrap">{user?.name}</span>
+                <span className="text-glass hidden sm:block whitespace-nowrap">{userProfile?.name || user?.name}</span>
                 <div className="flex items-center gap-2">
-                  <Button variant="ghost" size="sm" className="p-2">
-                    <HelpCircle size={16} />
-                  </Button>
+                  <div className="relative help-dropdown">
+                    <Button 
+                      variant="ghost" 
+                      size="sm" 
+                      className="p-2"
+                      onClick={() => setShowHelp(!showHelp)}
+                    >
+                      <HelpCircle size={16} />
+                    </Button>
+                    
+                    {showHelp && (
+                      <div className="absolute right-0 top-12 w-64 glass-card rounded-xl p-4 z-50 shadow-lg">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="font-semibold text-glass">Help & Support</h3>
+                          <button
+                            onClick={() => setShowHelp(false)}
+                            className="p-1 hover:bg-white hover:bg-opacity-20 rounded transition-colors"
+                          >
+                            <X size={16} className="text-glass-muted" />
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('User Guide coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <FileText size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">User Guide</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Contact Support: support@propertypro.com');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Mail size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Contact Support</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('FAQ coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <HelpCircle size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">FAQ</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Video Tutorials coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <ExternalLink size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Video Tutorials</span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -718,6 +826,7 @@ export const PaymentHistory: React.FC = () => {
                   <th className="text-left p-4 text-sm font-medium text-glass">Tenant</th>
                   <th className="text-left p-4 text-sm font-medium text-glass">Amount</th>
                   <th className="text-left p-4 text-sm font-medium text-glass">Type</th>
+                  <th className="text-left p-4 text-sm font-medium text-glass">Paid For</th>
                   <th className="text-left p-4 text-sm font-medium text-glass">Method</th>
                   <th className="text-left p-4 text-sm font-medium text-glass">Reference</th>
                   <th className="text-left p-4 text-sm font-medium text-glass">Status</th>
@@ -749,6 +858,27 @@ export const PaymentHistory: React.FC = () => {
                           </span>
                         )}
                       </div>
+                    </td>
+                    <td className="p-4 text-sm text-glass">
+                      {payment.payment_period ? (() => {
+                        // Format payment_period (YYYY-MM-DD or YYYY-MM) to readable format
+                        const period = payment.payment_period;
+                        try {
+                          const date = new Date(period);
+                          if (!isNaN(date.getTime())) {
+                            return date.toLocaleDateString('en-US', { year: 'numeric', month: 'short' });
+                          }
+                          // Try parsing as YYYY-MM format
+                          if (period.match(/^\d{4}-\d{2}$/)) {
+                            const [year, month] = period.split('-');
+                            const monthDate = new Date(parseInt(year), parseInt(month) - 1, 1);
+                            return monthDate.toLocaleDateString('en-US', { year: 'numeric', month: 'short' });
+                          }
+                          return period;
+                        } catch {
+                          return period;
+                        }
+                      })() : 'N/A'}
                     </td>
                     <td className="p-4 text-sm text-glass">
                       {formatPaymentMethod(payment.method)}

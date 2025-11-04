@@ -16,6 +16,53 @@ export interface DocumentWithLeaseStatus {
 }
 
 /**
+ * Get lease status for a specific lease by lease ID
+ */
+export const getLeaseStatusById = async (leaseId: string): Promise<LeaseStatus | null> => {
+  try {
+    const { data, error } = await supabase
+      .from('leases')
+      .select('id, end_date, is_active')
+      .eq('id', leaseId)
+      .single();
+
+    if (error) {
+      console.error('Error fetching lease:', error);
+      return null;
+    }
+
+    if (!data) {
+      return null;
+    }
+
+    // If lease is inactive, return inactive status
+    if (!data.is_active) {
+      return {
+        status: 'inactive',
+        message: 'Lease Inactive: Ended',
+        daysRemaining: 0,
+        priority: 2
+      };
+    }
+
+    // If no end date, consider it active
+    if (!data.end_date) {
+      return {
+        status: 'active',
+        message: 'Active',
+        daysRemaining: 0,
+        priority: 1
+      };
+    }
+
+    return calculateLeaseStatus(data.end_date);
+  } catch (error) {
+    console.error('Error getting lease status by ID:', error);
+    return null;
+  }
+};
+
+/**
  * Get lease status for a property by property ID
  */
 export const getPropertyLeaseStatus = async (propertyId: string): Promise<LeaseStatus | null> => {
@@ -57,43 +104,34 @@ export const getPropertyLeaseStatus = async (propertyId: string): Promise<LeaseS
 
 /**
  * Enhance documents with lease status information
+ * Priority: lease_id (if document is tied to a specific lease) > property_id
  */
 export const enhanceDocumentsWithLeaseStatus = async (
   documents: any[],
   propertyId?: string
 ): Promise<DocumentWithLeaseStatus[]> => {
   try {
-    // If propertyId is provided, get lease status for that specific property
-    if (propertyId) {
-      const leaseStatus = await getPropertyLeaseStatus(propertyId);
-      return documents.map(doc => ({
-        ...doc,
-        propertyId,
-        leaseStatus
-      }));
-    }
-
-    // If no propertyId, we need to get lease status for each document's property
     const enhancedDocuments: DocumentWithLeaseStatus[] = [];
     
     for (const doc of documents) {
-      // Get property ID from document (assuming it's stored in the document)
-      const docPropertyId = doc.property_id || doc.propertyId;
+      let leaseStatus: LeaseStatus | null = null;
+      const docPropertyId = doc.property_id || doc.propertyId || propertyId;
       
-      if (docPropertyId) {
-        const leaseStatus = await getPropertyLeaseStatus(docPropertyId);
-        enhancedDocuments.push({
-          ...doc,
-          propertyId: docPropertyId,
-          leaseStatus
-        });
-      } else {
-        enhancedDocuments.push({
-          ...doc,
-          propertyId: '',
-          leaseStatus: null
-        });
+      // Priority 1: If document has a lease_id, get status from that specific lease
+      if (doc.lease_id && doc.doc_type === 'lease') {
+        leaseStatus = await getLeaseStatusById(doc.lease_id);
       }
+      
+      // Priority 2: If no lease_id or lease status not found, fallback to property's active lease
+      if (!leaseStatus && docPropertyId) {
+        leaseStatus = await getPropertyLeaseStatus(docPropertyId);
+      }
+      
+      enhancedDocuments.push({
+        ...doc,
+        propertyId: docPropertyId || '',
+        leaseStatus: leaseStatus || undefined
+      });
     }
 
     return enhancedDocuments;
@@ -101,8 +139,8 @@ export const enhanceDocumentsWithLeaseStatus = async (
     console.error('Error enhancing documents with lease status:', error);
     return documents.map(doc => ({
       ...doc,
-      propertyId: doc.property_id || doc.propertyId || '',
-      leaseStatus: null
+      propertyId: doc.property_id || doc.propertyId || propertyId || '',
+      leaseStatus: undefined
     }));
   }
 };

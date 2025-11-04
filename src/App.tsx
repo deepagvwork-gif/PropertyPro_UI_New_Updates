@@ -15,7 +15,6 @@ import { Home, Zap, DollarSign, MessageCircle, Building, Users, Star, Clock, Tre
 import { useAuth } from './hooks/useAuth';
 import { useNavigate } from 'react-router-dom';
 import { PeriodProvider } from './context/PeriodContext';
-import { HistoricalLeasesProvider } from './context/HistoricalLeasesContext';
 
 // Import notification test utility (available in console)
 // import './utils/testNotificationGeneration'; // Commented out to prevent interference with auth
@@ -319,8 +318,7 @@ function App() {
   return (
     <ErrorBoundary>
       <PeriodProvider>
-        <HistoricalLeasesProvider>
-          <Router>
+        <Router>
           <Routes>
           {/* Landing Page */}
           <Route path="/" element={<LandingPage />} />
@@ -463,7 +461,6 @@ function App() {
             onPositionChange={setChatbotPosition}
           />
           </Router>
-        </HistoricalLeasesProvider>
       </PeriodProvider>
     </ErrorBoundary>
   );

@@ -94,11 +94,40 @@ export const useAuth = () => {
             phone: authData.user.user_metadata?.phone || '',
             role: 'owner',
           });
+          // Extract phone_country_code and phone_number from phone metadata if available
+          const phoneMetadata = authData.user.user_metadata?.phone || '';
+          let phoneCountryCode: number | null = null;
+          let phoneNumber: number | null = null;
+          
+          // Try to parse phone from metadata (format: "+91 9876543210" or "9876543210")
+          if (phoneMetadata) {
+            if (phoneMetadata.startsWith('+')) {
+              const parts = phoneMetadata.replace('+', '').split(' ');
+              if (parts.length >= 2) {
+                phoneCountryCode = parseInt(parts[0], 10) || null;
+                phoneNumber = parseInt(parts.slice(1).join(''), 10) || null;
+              } else {
+                // Just digits after +, assume first 1-4 digits are country code
+                const match = phoneMetadata.match(/^\+(\d{1,4})(.+)$/);
+                if (match) {
+                  phoneCountryCode = parseInt(match[1], 10) || null;
+                  phoneNumber = parseInt(match[2], 10) || null;
+                }
+              }
+            } else if (/^\d+$/.test(phoneMetadata)) {
+              // Just digits, assume India (91)
+              phoneCountryCode = 91;
+              phoneNumber = parseInt(phoneMetadata, 10) || null;
+            }
+          }
+          
           const { error: userTableError } = await supabase.from('users').insert({
             id: authData.user.id,
             name: authData.user.user_metadata?.full_name || '',
             email: authData.user.email,
-            phone: authData.user.user_metadata?.phone || '',
+            phone: phoneMetadata, // Legacy field
+            phone_country_code: phoneCountryCode,
+            phone_number: phoneNumber,
             role: 'owner',
           });
           if (userTableError) {
@@ -149,8 +178,7 @@ export const useAuth = () => {
           emailRedirectTo: `${window.location.origin}/#/auth/callback`,
           data: {
             full_name: data.name,
-            phone: data.phone,
-            property_count: data.propertyCount
+            phone: data.phone
           }
         }
       });

@@ -12,6 +12,8 @@
  * - Classifies amounts as pending vs overdue
  */
 
+import { parseDateColumn } from './timezoneUtils';
+
 export interface MonthlyBreakdown {
   /** Period identifier in YYYY-MM format */
   period: string;
@@ -98,8 +100,9 @@ export const getHistoricalLeasesForProperty = (
   return allLeases.filter(lease => {
     if (lease.property_id !== propertyId) return false;
     
-    const leaseStart = new Date(lease.start_date);
-    const leaseEnd = lease.end_date ? new Date(lease.end_date) : toDate;
+    // Use timezone-safe parsing to avoid day shifts in different timezones
+    const leaseStart = parseDateColumn(lease.start_date);
+    const leaseEnd = lease.end_date ? parseDateColumn(lease.end_date) : toDate;
     
     // Check if lease overlaps with the date range
     return leaseStart <= toDate && leaseEnd >= fromDate;
@@ -117,8 +120,9 @@ export const getLeaseForPeriod = (
   const leases = allLeases.filter(lease => {
     if (lease.property_id !== propertyId) return false;
     
-    const leaseStart = new Date(lease.start_date);
-    const leaseEnd = lease.end_date ? new Date(lease.end_date) : new Date(9999, 11, 31);
+    // Use timezone-safe parsing to avoid day shifts in different timezones
+    const leaseStart = parseDateColumn(lease.start_date);
+    const leaseEnd = lease.end_date ? parseDateColumn(lease.end_date) : new Date(9999, 11, 31);
     
     // Check if period falls within lease dates
     return periodDate >= leaseStart && periodDate <= leaseEnd;
@@ -126,7 +130,7 @@ export const getLeaseForPeriod = (
   
   // Return the most recent lease if multiple overlap (shouldn't happen with proper data)
   return leases.sort((a, b) => 
-    new Date(b.start_date).getTime() - new Date(a.start_date).getTime()
+    parseDateColumn(b.start_date).getTime() - parseDateColumn(a.start_date).getTime()
   )[0] || null;
 };
 
@@ -140,8 +144,9 @@ const calculateMonthlyRent = (
 ): { dueAmount: number; daysOccupied: number; isPartialMonth: boolean } => {
   const firstDayOfPeriod = new Date(periodYear, periodMonth, 1);
   const lastDayOfPeriod = new Date(periodYear, periodMonth + 1, 0);
-  const leaseStartDate = new Date(lease.start_date);
-  const leaseEndDate = lease.end_date ? new Date(lease.end_date) : new Date(9999, 11, 31);
+  // Use timezone-safe parsing to avoid day shifts in different timezones
+  const leaseStartDate = parseDateColumn(lease.start_date);
+  const leaseEndDate = lease.end_date ? parseDateColumn(lease.end_date) : new Date(9999, 11, 31);
   
   // If lease doesn't overlap with this period, no rent due
   if (leaseEndDate < firstDayOfPeriod || leaseStartDate > lastDayOfPeriod) {
@@ -297,7 +302,8 @@ export const calculateAccumulatedRentStatus = (
   currentDate: Date = new Date()
 ): EnhancedRentStatus => {
   // Get all leases for this property up to selected period
-  const leaseStartDate = new Date(property.start_date);
+  // Use timezone-safe parsing to avoid day shifts in different timezones
+  const leaseStartDate = parseDateColumn(property.start_date);
   const historicalLeases = getHistoricalLeasesForProperty(
     property.property_id,
     allLeases,
@@ -325,12 +331,12 @@ export const calculateAccumulatedRentStatus = (
   
   // Get the earliest lease start date
   const earliestLeaseStart = historicalLeases
-    .map(l => new Date(l.start_date))
+    .map(l => parseDateColumn(l.start_date))
     .sort((a, b) => a.getTime() - b.getTime())[0];
   
   // Find the latest lease end date (or use selected period if no end date)
   const latestLeaseEnd = historicalLeases
-    .map(l => l.end_date ? new Date(l.end_date) : new Date(9999, 11, 31))
+    .map(l => l.end_date ? parseDateColumn(l.end_date) : new Date(9999, 11, 31))
     .sort((a, b) => b.getTime() - a.getTime())[0];
   
   // Cap the selected period at the latest lease end date

@@ -1,7 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { ChevronLeft, ChevronRight, RefreshCw, History } from 'lucide-react';
+import React, { useState, useMemo } from 'react';
+import { ChevronLeft, ChevronRight, Calendar } from 'lucide-react';
 import { usePeriod } from '../../context/PeriodContext';
-import { useHistoricalLeases } from '../../context/HistoricalLeasesContext';
 import { getAvailableFinancialYears, getPeriodsForFY } from '../../utils/accumulatedRentCalculations';
 
 /**
@@ -15,18 +14,28 @@ export const CompactPeriodSelector: React.FC = () => {
     setFinancialYear,
     goToPreviousPeriod,
     goToNextPeriod,
-    refresh
+    resetToCurrentMonth
   } = usePeriod();
   
-  const { showHistoricalLeases, toggleHistoricalLeases } = useHistoricalLeases();
   
   const [availableFYs] = useState(getAvailableFinancialYears());
-  const [availablePeriods, setAvailablePeriods] = useState(getPeriodsForFY(selectedPeriod.financialYear));
+  const allPeriodsForFY = useMemo(() => getPeriodsForFY(selectedPeriod.financialYear), [selectedPeriod.financialYear]);
   
-  // Update available periods when FY changes
-  useEffect(() => {
-    setAvailablePeriods(getPeriodsForFY(selectedPeriod.financialYear));
-  }, [selectedPeriod.financialYear]);
+  // Filter out future periods - only show periods up to current month
+  const availablePeriods = useMemo(() => {
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const currentMonth = now.getMonth();
+    
+    return allPeriodsForFY.filter(period => {
+      // If period year is before current year, include it
+      if (period.year < currentYear) return true;
+      // If period year is after current year, exclude it
+      if (period.year > currentYear) return false;
+      // If same year, only include if month is <= current month
+      return period.month <= currentMonth;
+    });
+  }, [allPeriodsForFY]);
   
   const handleFYChange = (fy: string) => {
     setFinancialYear(fy);
@@ -100,34 +109,14 @@ export const CompactPeriodSelector: React.FC = () => {
         </div>
       </div>
       
-      {/* Historical Leases Toggle with Slider */}
-      <div className="flex items-center gap-2 px-3 py-1.5 glass-card rounded-lg">
-        <History className="w-4 h-4 text-glass" />
-        <span className="text-xs font-medium text-glass whitespace-nowrap">Historical</span>
-        <button
-          onClick={toggleHistoricalLeases}
-          className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-green-800 focus:ring-offset-2 ${
-            showHistoricalLeases ? 'bg-green-600' : 'bg-gray-400'
-          }`}
-          title={showHistoricalLeases ? "Hide historical leases" : "Show historical leases"}
-          role="switch"
-          aria-checked={showHistoricalLeases}
-        >
-          <span
-            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-              showHistoricalLeases ? 'translate-x-4' : 'translate-x-0.5'
-            }`}
-          />
-        </button>
-      </div>
-      
-      {/* Refresh Button */}
+      {/* Current Month Button */}
       <button
-        onClick={refresh}
-        className="p-1.5 glass hover:bg-white hover:bg-opacity-20 rounded-lg transition-colors"
-        title="Refresh data"
+        onClick={resetToCurrentMonth}
+        className="flex items-center gap-2 px-3 py-1.5 glass hover:bg-white hover:bg-opacity-20 rounded-lg transition-colors"
+        title="Jump to current month"
       >
-        <RefreshCw className="w-4 h-4 text-glass" />
+        <Calendar className="w-4 h-4 text-glass" />
+        <span className="text-xs font-medium text-glass whitespace-nowrap">Current Month</span>
       </button>
     </div>
   );

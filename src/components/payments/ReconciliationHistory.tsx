@@ -14,12 +14,16 @@ import {
   Eye,
   Calendar,
   Filter,
-  RefreshCw
+  RefreshCw,
+  Mail,
+  ExternalLink
 } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { NotificationBell } from '../ui/NotificationBell';
 import { Logo } from '../ui/Logo';
 import { useAuth } from '../../hooks/useAuth';
+import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
+import { getUserProfile } from '../../utils/settingsUtils';
 import { formatDateDDMMYYYY } from '../../utils/timezoneUtils';
 import { supabase } from '../../lib/supabase';
 import { formatFileSize } from '../../utils/bankStatementUpload';
@@ -45,6 +49,8 @@ const ReconciliationHistory: React.FC = () => {
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [showHelp, setShowHelp] = useState(false);
+  const [userProfile, setUserProfile] = useState<any>(null);
 
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -54,6 +60,35 @@ const ReconciliationHistory: React.FC = () => {
       loadSessions();
     }
   }, [user]);
+
+  // Fetch user profile
+  useEffect(() => {
+    const fetchUserProfile = async () => {
+      if (user?.id) {
+        try {
+          const profile = await getUserProfile(user.id);
+          setUserProfile(profile);
+        } catch (error) {
+          console.warn('Error fetching user profile:', error);
+        }
+      }
+    };
+    fetchUserProfile();
+  }, [user?.id]);
+
+  // Close help dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (showHelp && !target.closest('.help-dropdown')) {
+        setShowHelp(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showHelp]);
 
   /**
    * Load reconciliation sessions
@@ -282,11 +317,82 @@ const ReconciliationHistory: React.FC = () => {
             <div className="flex items-center gap-4">
               <NotificationBell />
               <div className="flex items-center gap-2">
-                <span className="text-glass hidden sm:block whitespace-nowrap">{user?.name}</span>
+                <span className="text-glass hidden sm:block whitespace-nowrap">{userProfile?.name || user?.name}</span>
                 <div className="flex items-center gap-2">
-                  <Button variant="ghost" size="sm" className="p-2">
-                    <HelpCircle size={16} />
-                  </Button>
+                  <div className="relative help-dropdown">
+                    <Button 
+                      variant="ghost" 
+                      size="sm" 
+                      className="p-2"
+                      onClick={() => setShowHelp(!showHelp)}
+                    >
+                      <HelpCircle size={16} />
+                    </Button>
+                    
+                    {showHelp && (
+                      <div className="absolute right-0 top-12 w-64 glass-card rounded-xl p-4 z-50 shadow-lg">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="font-semibold text-glass">Help & Support</h3>
+                          <button
+                            onClick={() => setShowHelp(false)}
+                            className="p-1 hover:bg-white hover:bg-opacity-20 rounded transition-colors"
+                          >
+                            <X size={16} className="text-glass-muted" />
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('User Guide coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <FileText size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">User Guide</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Contact Support: support@propertypro.com');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Mail size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Contact Support</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('FAQ coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <HelpCircle size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">FAQ</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Video Tutorials coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <ExternalLink size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Video Tutorials</span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -298,6 +404,11 @@ const ReconciliationHistory: React.FC = () => {
                 </div>
               </div>
             </div>
+          </div>
+          
+          {/* Second Row: Compact Period Selector */}
+          <div className="border-t border-white border-opacity-10 py-3">
+            <CompactPeriodSelector />
           </div>
         </div>
       </header>

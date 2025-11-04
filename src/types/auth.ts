@@ -2,7 +2,9 @@ export interface User {
   id: string;
   name: string;
   email: string;
-  phone: string;
+  phone: string; // Legacy field - kept for backward compatibility
+  phone_country_code?: number | null;
+  phone_number?: number | null;
   propertyCount: number;
   isVerified: boolean;
 }
@@ -16,8 +18,9 @@ export interface LoginForm {
 export interface SignupForm {
   name: string;
   email: string;
-  phone: string;
-  propertyCount: number;
+  phone: string; // Legacy field - kept for backward compatibility
+  phone_country_code: number | null;
+  phone_number: number | null;
   password: string;
   confirmPassword: string;
 }

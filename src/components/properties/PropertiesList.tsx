@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Search, Grid3x3 as Grid3X3, List, Plus, MapPin, User, Mail, LogOut, HelpCircle, SlidersHorizontal, ArrowUpDown, Trash2, AlertCircle, X, CheckSquare, Square, IndianRupee } from 'lucide-react';
+import { Search, Grid3x3 as Grid3X3, List, Plus, MapPin, User, Mail, LogOut, HelpCircle, SlidersHorizontal, ArrowUpDown, Trash2, AlertCircle, X, IndianRupee, FileText, ExternalLink } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { Input } from '../webapp-ui/Input';
 import { Logo } from '../ui/Logo';
@@ -15,10 +15,12 @@ import { NotificationBell } from '../ui/NotificationBell';
 import { PaymentService } from '../../services/paymentService';
 import { MessageComposer } from '../ui/MessageComposer';
 import { usePeriod } from '../../context/PeriodContext';
-import { useHistoricalLeases } from '../../context/HistoricalLeasesContext';
+import { getPeriodUnderConsideration, getLeasesForPeriod, getLatestLeaseForPeriod } from '../../utils/periodLeaseUtils';
 import { useAccumulatedRentStatus } from '../../hooks/useAccumulatedRentStatus';
 import { usePropertiesRentLedger } from '../../hooks/usePropertiesRentLedger';
 import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
+import { getUserProfile } from '../../utils/settingsUtils';
+import { formatPhoneNumber } from '../../utils/countryCodes';
 
 interface Property {
   id: string;
@@ -26,7 +28,9 @@ interface Property {
   address: string;
   rent: number;
   tenant: string;
-  tenantPhone: string;
+  tenantPhone: string; // Legacy field
+  tenantPhoneCountryCode?: number | null;
+  tenantPhoneNumber?: number | null;
   tenantEmail: string;
   status: 'occupied' | 'vacant' | 'maintenance';
   paymentStatus: 'paid' | 'pending' | 'overdue' | null;
@@ -71,6 +75,8 @@ interface SupabaseProperty {
     tenants?: {
       name: string;
       phone: string;
+      phone_country_code?: number | null;
+      phone_number?: number | null;
       email: string;
     };
   }[];
@@ -93,58 +99,32 @@ export const PropertiesList: React.FC = () => {
   const [selectedProperty, setSelectedProperty] = useState<Property | null>(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [propertyToDelete, setPropertyToDelete] = useState<Property | null>(null);
-  const [showDeleted, setShowDeleted] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [userProfile, setUserProfile] = useState<any>(null);
   
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const { selectedPeriod } = usePeriod();
-  const { showHistoricalLeases } = useHistoricalLeases();
-  
-  // Helper: Find relevant lease for a given period
-  const getRelevantLease = (leases: any[], period: { year: number; month: number }, includeHistorical: boolean) => {
-    if (!leases || leases.length === 0) return null;
-    
-    if (includeHistorical) {
-      // For historical view: find lease that was active during the selected period
-      const periodStart = new Date(period.year, period.month, 1);
-      const periodEnd = new Date(period.year, period.month + 1, 0, 23, 59, 59);
-      
-      return leases.find(l => {
-        const leaseStart = new Date(l.start_date);
-        const leaseEnd = l.end_date ? new Date(l.end_date) : new Date(2099, 11, 31);
-        
-        // Lease overlaps with period if:
-        // lease start <= period end AND lease end >= period start
-        return leaseStart <= periodEnd && leaseEnd >= periodStart;
-      });
-    } else {
-      // For current view: find lease that is active NOW (current date)
-      const now = new Date();
-      
-      return leases.find(l => {
-        const leaseStart = new Date(l.start_date);
-        const leaseEnd = l.end_date ? new Date(l.end_date) : new Date(2099, 11, 31);
-        
-        return leaseStart <= now && leaseEnd >= now;
-      });
-    }
-  };
   
   // Prepare data for accumulated rent hook
+  // IMPORTANT: Only use ACTIVE leases for payment calculations (is_active = true)
+  // This ensures payment status only reflects active leases, not expired/inactive ones
   const propertiesForRent = supabaseProperties
     .filter(p => p.leases && p.leases.length > 0)
     .map(p => {
-      const relevantLease = getRelevantLease(p.leases!, selectedPeriod, showHistoricalLeases);
-      if (!relevantLease) return null;
+      // For payment calculations: always use active lease only
+      const activeLease = p.leases!.find(l => l.is_active);
+      if (!activeLease) return null;
+      
       return {
         id: p.id,
         name: p.name,
         address: p.address,
-        lease_id: relevantLease.id,
-        monthly_rent: relevantLease.monthly_rent,
-        start_date: relevantLease.start_date,
-        end_date: relevantLease.end_date,
-        is_active: relevantLease.is_active
+        lease_id: activeLease.id, // Use active lease for payment calculations
+        monthly_rent: activeLease.monthly_rent,
+        start_date: activeLease.start_date,
+        end_date: activeLease.end_date,
+        is_active: activeLease.is_active
       };
     })
     .filter(Boolean) as Array<{
@@ -180,6 +160,19 @@ export const PropertiesList: React.FC = () => {
 
   // Fetch properties from Supabase
   useEffect(() => {
+    // Fetch user profile
+    const fetchUserProfile = async () => {
+      if (user?.id) {
+        try {
+          const profile = await getUserProfile(user.id);
+          setUserProfile(profile);
+        } catch (error) {
+          console.warn('Error fetching user profile:', error);
+        }
+      }
+    };
+    fetchUserProfile();
+
     if (!user?.id) {
       setLoading(false);
       return;
@@ -206,6 +199,8 @@ export const PropertiesList: React.FC = () => {
               tenants(
                 name,
                 phone,
+                phone_country_code,
+                phone_number,
                 email
               )
             ),
@@ -247,12 +242,28 @@ export const PropertiesList: React.FC = () => {
     fetchProperties();
   }, [user?.id]);
 
+  // Close help dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (showHelp && !target.closest('.help-dropdown')) {
+        setShowHelp(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showHelp]);
+
   // Memoize property statuses to prevent infinite loop
+  // IMPORTANT: Only calculate payment status for ACTIVE leases (is_active = true)
   const propertyStatuses = useMemo(() => {
     const statusMap = new Map();
     supabaseProperties.forEach(prop => {
-      const relevantLease = getRelevantLease(prop.leases || [], selectedPeriod, showHistoricalLeases);
-      if (relevantLease && prop.status === 'occupied') {
+      // Only calculate payment status for properties with ACTIVE leases
+      const activeLease = prop.leases?.find(l => l.is_active);
+      if (activeLease && prop.status === 'occupied') {
         // Prefer ledger status over accumulated status
         const ledgerStatus = ledgerStatusMap.get(prop.id);
         const accumulatedStatus = getPropertyStatus(prop.id);
@@ -273,25 +284,58 @@ export const PropertiesList: React.FC = () => {
       }
     });
     return statusMap;
-  }, [supabaseProperties, getPropertyStatus, ledgerStatusMap, selectedPeriod, showHistoricalLeases]);
+  }, [supabaseProperties, getPropertyStatus, ledgerStatusMap, selectedPeriod]);
+
+  // Calculate period under consideration (selectedPeriod - 1 month)
+  const periodUnderConsideration = React.useMemo(() => {
+    return getPeriodUnderConsideration(selectedPeriod);
+  }, [selectedPeriod]);
 
   // Convert Supabase data to UI format
   useEffect(() => {
     if (supabaseProperties.length > 0) {
       const convertedProperties: Property[] = supabaseProperties.map(prop => {
-        // Get relevant lease based on period and historical toggle
-        const relevantLease = getRelevantLease(prop.leases || [], selectedPeriod, showHistoricalLeases);
-        const tenant = relevantLease?.tenants || null;
+        // Get all leases active during period under consideration
+        const leasesForPeriod = prop.leases && prop.leases.length > 0 
+          ? getLeasesForPeriod(prop.leases, periodUnderConsideration.year, periodUnderConsideration.month)
+          : [];
         
+        // Get latest lease for rent calculation (if multiple leases, use latest)
+        const latestLease = leasesForPeriod.length > 0 
+          ? leasesForPeriod[0] // Already sorted with newest first
+          : null;
         
-        // Calculate rent status using accumulated rent system - only for occupied properties
+        // Get active lease for payment status calculation (always use is_active = true)
+        const activeLease = prop.leases?.find(l => l.is_active);
+        
+        // Build tenant names: active tenants first, then inactive (separated by comma)
+        const tenantNames: string[] = [];
+        leasesForPeriod.forEach(lease => {
+          if (lease.tenants?.name) {
+            const tenantName = lease.is_active 
+              ? lease.tenants.name 
+              : `${lease.tenants.name} (inactive)`;
+            tenantNames.push(tenantName);
+          }
+        });
+        const tenantDisplay = tenantNames.length > 0 ? tenantNames.join(', ') : 'Vacant';
+        
+        // Get first tenant's contact info for display (prefer active tenant)
+        const firstTenant = leasesForPeriod.find(l => l.is_active && l.tenants)?.tenants 
+          || leasesForPeriod.find(l => l.tenants)?.tenants 
+          || null;
+        
+        // Calculate rent status using accumulated rent system
+        // IMPORTANT: Only calculate for ACTIVE leases (is_active = true)
         let paymentStatus: 'paid' | 'pending' | 'overdue' | null = null;
         let dueAmount = 0;
         let accumulatedDue = 0;
         let monthlyDue = 0;
         let overdueAmount = 0;
         let pendingAmount = 0;
-        if (relevantLease && prop.status === 'occupied') {
+        
+        // Only calculate payment status if there's an ACTIVE lease
+        if (activeLease && prop.status === 'occupied') {
           const rentStatus = propertyStatuses.get(prop.id);
           if (rentStatus) {
             paymentStatus = rentStatus.status;
@@ -303,19 +347,29 @@ export const PropertiesList: React.FC = () => {
           }
         }
         
-        // Calculate lease status
-        const leaseStatus = relevantLease?.end_date ? 
-          calculateLeaseStatus(relevantLease.end_date) : 
-          { status: 'active', message: 'No Lease', daysRemaining: 0, priority: 1 };
+        // Calculate lease status for latest lease (or active lease if no period leases)
+        const displayLease = latestLease || activeLease;
+        const leaseStatus = displayLease?.end_date ? 
+          calculateLeaseStatus(displayLease.end_date) : 
+          { status: 'active' as const, message: 'No Lease', daysRemaining: 0, priority: 1 };
+        
+        // If lease is inactive, override status
+        if (latestLease && !latestLease.is_active) {
+          leaseStatus.status = 'inactive';
+          leaseStatus.message = 'Lease Inactive: Ended';
+          leaseStatus.priority = 2;
+        }
         
         return {
           id: prop.id,
           name: prop.name || 'Unnamed Property',
           address: prop.address || 'Address not available',
-          rent: relevantLease?.monthly_rent || 0,
-          tenant: tenant?.name || 'Vacant',
-          tenantPhone: tenant?.phone || '',
-          tenantEmail: tenant?.email || '',
+          rent: latestLease?.monthly_rent || activeLease?.monthly_rent || 0, // Use latest lease rent, fallback to active
+          tenant: tenantDisplay, // Show all tenants with inactive markers
+          tenantPhone: firstTenant ? (formatPhoneNumber(firstTenant.phone_country_code, firstTenant.phone_number) || firstTenant.phone || '') : '', // Legacy field
+          tenantPhoneCountryCode: firstTenant?.phone_country_code || null,
+          tenantPhoneNumber: firstTenant?.phone_number || null,
+          tenantEmail: firstTenant?.email || '',
           status: (prop.status as 'occupied' | 'vacant' | 'maintenance') || 'vacant',
           paymentStatus,
           leaseStatus,
@@ -323,7 +377,7 @@ export const PropertiesList: React.FC = () => {
             prop.property_images.find((img: any) => img.is_primary)?.image_url || 
             prop.property_images[0]?.image_url || 
             '/placeholder-property.jpg' : '/placeholder-property.jpg',
-          dueDate: relevantLease?.end_date || 'No lease',
+          dueDate: displayLease?.end_date || 'No lease',
           propertyType: (prop.property_type as 'apartment' | 'co-working-space' | 'duplex' | 'independent-house' | 'office' | 'penthouse' | 'retail-space' | 'serviced-apartment' | 'shop' | 'studio-apartment' | 'villa') || 'apartment',
           bedrooms: prop.bedrooms || 1,
           area: prop.area || 0,
@@ -336,7 +390,7 @@ export const PropertiesList: React.FC = () => {
       });
       setProperties(convertedProperties);
     }
-  }, [supabaseProperties, propertyStatuses, selectedPeriod, showHistoricalLeases]);
+  }, [supabaseProperties, propertyStatuses, periodUnderConsideration]);
 
   // Delete property function (soft-end active leases and mark property inactive)
   const deleteProperty = async (id: string) => {
@@ -544,7 +598,7 @@ export const PropertiesList: React.FC = () => {
               )}
             </div>
           )}
-          {property.leaseStatus && property.leaseStatus.status !== 'active' && (
+          {property.leaseStatus && (
             <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(property.leaseStatus.status)}`}>
               {getLeaseStatusIcon(property.leaseStatus.status)} {property.leaseStatus.message}
             </span>
@@ -670,7 +724,7 @@ export const PropertiesList: React.FC = () => {
                   )}
                 </div>
               )}
-              {property.leaseStatus && property.leaseStatus.status !== 'active' && (
+              {property.leaseStatus && (
                 <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(property.leaseStatus.status)}`}>
                   {getLeaseStatusIcon(property.leaseStatus.status)} {property.leaseStatus.message}
                 </span>
@@ -772,11 +826,82 @@ export const PropertiesList: React.FC = () => {
               <NotificationBell />
 
               <div className="flex items-center gap-2">
-                <span className="text-glass hidden sm:block whitespace-nowrap">{user?.name}</span>
+                <span className="text-glass hidden sm:block whitespace-nowrap">{userProfile?.name || user?.name}</span>
                 <div className="flex items-center gap-2">
-                  <Button variant="ghost" size="sm" className="p-2">
-                    <HelpCircle size={16} />
-                  </Button>
+                  <div className="relative help-dropdown">
+                    <Button 
+                      variant="ghost" 
+                      size="sm" 
+                      className="p-2"
+                      onClick={() => setShowHelp(!showHelp)}
+                    >
+                      <HelpCircle size={16} />
+                    </Button>
+                    
+                    {showHelp && (
+                      <div className="absolute right-0 top-12 w-64 glass-card rounded-xl p-4 z-50 shadow-lg">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="font-semibold text-glass">Help & Support</h3>
+                          <button
+                            onClick={() => setShowHelp(false)}
+                            className="p-1 hover:bg-white hover:bg-opacity-20 rounded transition-colors"
+                          >
+                            <X size={16} className="text-glass-muted" />
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('User Guide coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <FileText size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">User Guide</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Contact Support: support@propertypro.com');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Mail size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Contact Support</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('FAQ coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <HelpCircle size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">FAQ</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Video Tutorials coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <ExternalLink size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Video Tutorials</span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -810,23 +935,6 @@ export const PropertiesList: React.FC = () => {
               Add Property
             </Button>
           </Link>
-        </div>
-
-        {/* Show Deleted Properties Toggle */}
-        <div className="mb-6">
-          <button
-            onClick={() => setShowDeleted(!showDeleted)}
-            className="flex items-center gap-2 px-4 py-2 rounded-lg glass-card hover:bg-white hover:bg-opacity-10 transition-colors"
-          >
-            {showDeleted ? (
-              <CheckSquare className="w-5 h-5 text-green-800" />
-            ) : (
-              <Square className="w-5 h-5 text-glass-muted" />
-            )}
-            <span className="text-sm font-medium text-glass">
-              Show Deleted Properties
-            </span>
-          </button>
         </div>
 
         {/* Search and Filters */}

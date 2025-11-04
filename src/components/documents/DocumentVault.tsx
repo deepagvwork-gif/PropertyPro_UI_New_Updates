@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { 
-   
+  Mail,
   LogOut, 
   HelpCircle, 
   Plus, 
@@ -9,7 +9,8 @@ import {
   Grid3x3 as Grid3X3, 
   List, 
   FileText, 
-  Upload, 
+  Upload,
+  ExternalLink, 
   Download, 
   Eye, 
   AlertTriangle,
@@ -34,6 +35,8 @@ import { getRelativeTime } from '../../utils/timezoneUtils';
 import { formatFileSize } from '../../utils/propertyImages';
 import { enhanceDocumentsWithLeaseStatus, DocumentWithLeaseStatus } from '../../utils/documentLeaseStatus';
 import { getLeaseStatusColor, getLeaseStatusIcon } from '../../utils/leaseStatus';
+import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
+import { getUserProfile } from '../../utils/settingsUtils';
 
 interface Document {
   id: string;
@@ -46,6 +49,7 @@ interface Document {
   url: string;
   thumbnail: string;
   property_id?: string;
+  lease_id?: string;
 }
 
 
@@ -88,6 +92,8 @@ export const DocumentVault: React.FC = () => {
   const [selectedPropertyId, setSelectedPropertyId] = useState<string>('');
   const [selectedDocType, setSelectedDocType] = useState<string>('other');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [showHelp, setShowHelp] = useState(false);
+  const [userProfile, setUserProfile] = useState<any>(null);
   
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -96,6 +102,35 @@ export const DocumentVault: React.FC = () => {
     await logout();
     navigate('/auth/login');
   };
+
+  // Fetch user profile
+  useEffect(() => {
+    const fetchUserProfile = async () => {
+      if (user?.id) {
+        try {
+          const profile = await getUserProfile(user.id);
+          setUserProfile(profile);
+        } catch (error) {
+          console.warn('Error fetching user profile:', error);
+        }
+      }
+    };
+    fetchUserProfile();
+  }, [user?.id]);
+
+  // Close help dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (showHelp && !target.closest('.help-dropdown')) {
+        setShowHelp(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showHelp]);
 
   // ⚡ OPTIMIZED: Fetch documents and properties from Supabase
   useEffect(() => {
@@ -132,7 +167,8 @@ export const DocumentVault: React.FC = () => {
           uploadDate: doc.uploaded_at || '',
           url: doc.url,
           thumbnail: 'https://images.pexels.com/photos/4386321/pexels-photo-4386321.jpeg?auto=compress&cs=tinysrgb&w=400',
-          property_id: doc.property_id
+          property_id: doc.property_id,
+          lease_id: doc.lease_id
         }));
         
         // Enhance documents with lease status
@@ -209,7 +245,8 @@ export const DocumentVault: React.FC = () => {
         uploadDate: doc.uploaded_at || '',
         url: doc.url || '',
         thumbnail: '/api/placeholder/150/150',
-        property_id: doc.property_id // Preserve property_id for lease status calculation
+        property_id: doc.property_id, // Preserve property_id for lease status calculation
+        lease_id: doc.lease_id
       }));
 
       // Enhance documents with lease status
@@ -268,7 +305,8 @@ export const DocumentVault: React.FC = () => {
         uploadDate: doc.uploaded_at || '',
         url: doc.url,
         thumbnail: 'https://images.pexels.com/photos/4386321/pexels-photo-4386321.jpeg?auto=compress&cs=tinysrgb&w=400',
-        property_id: doc.property_id
+        property_id: doc.property_id,
+        lease_id: doc.lease_id
       }));
       
       // Enhance documents with lease status
@@ -365,7 +403,7 @@ export const DocumentVault: React.FC = () => {
             {document.doc_type || 'Document'}
           </span>
           {/* Lease Status Alert for Lease Agreements */}
-          {document.doc_type === 'lease' && document.leaseStatus && document.leaseStatus.status !== 'active' && (
+          {document.doc_type === 'lease' && document.leaseStatus && (
             <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(document.leaseStatus.status)}`}>
               {getLeaseStatusIcon(document.leaseStatus.status)} {document.leaseStatus.message}
             </span>
@@ -460,7 +498,7 @@ export const DocumentVault: React.FC = () => {
                 <span className="text-xs text-glass-muted">•</span>
                 <span className="text-sm text-glass-muted">{document.propertyName}</span>
                 {/* Lease Status Alert for Lease Agreements */}
-                {document.doc_type === 'lease' && document.leaseStatus && document.leaseStatus.status !== 'active' && (
+                {document.doc_type === 'lease' && document.leaseStatus && (
                   <>
                     <span className="text-xs text-glass-muted">•</span>
                     <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(document.leaseStatus.status)}`}>
@@ -563,11 +601,82 @@ export const DocumentVault: React.FC = () => {
               <NotificationBell />
 
               <div className="flex items-center gap-2">
-                <span className="text-glass hidden sm:block whitespace-nowrap">{user?.name}</span>
+                <span className="text-glass hidden sm:block whitespace-nowrap">{userProfile?.name || user?.name}</span>
                 <div className="flex items-center gap-2">
-                  <Button variant="ghost" size="sm" className="p-2">
-                    <HelpCircle size={16} />
-                  </Button>
+                  <div className="relative help-dropdown">
+                    <Button 
+                      variant="ghost" 
+                      size="sm" 
+                      className="p-2"
+                      onClick={() => setShowHelp(!showHelp)}
+                    >
+                      <HelpCircle size={16} />
+                    </Button>
+                    
+                    {showHelp && (
+                      <div className="absolute right-0 top-12 w-64 glass-card rounded-xl p-4 z-50 shadow-lg">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="font-semibold text-glass">Help & Support</h3>
+                          <button
+                            onClick={() => setShowHelp(false)}
+                            className="p-1 hover:bg-white hover:bg-opacity-20 rounded transition-colors"
+                          >
+                            <X size={16} className="text-glass-muted" />
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('User Guide coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <FileText size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">User Guide</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Contact Support: support@propertypro.com');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Mail size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Contact Support</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('FAQ coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <HelpCircle size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">FAQ</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Video Tutorials coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <ExternalLink size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Video Tutorials</span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -579,6 +688,11 @@ export const DocumentVault: React.FC = () => {
                 </div>
               </div>
             </div>
+          </div>
+          
+          {/* Second Row: Compact Period Selector */}
+          <div className="border-t border-white border-opacity-10 py-3">
+            <CompactPeriodSelector />
           </div>
         </div>
       </header>

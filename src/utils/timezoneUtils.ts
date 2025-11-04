@@ -310,3 +310,47 @@ export const getCurrentISTDateInput = (): string => {
   const istDate = getCurrentIST();
   return istDate.toISOString().split('T')[0];
 };
+
+/**
+ * Parse a date string from PostgreSQL date column (YYYY-MM-DD) in a timezone-safe way
+ * PostgreSQL date columns return strings like "2025-10-14" (no time, no timezone)
+ * This function treats them as local dates to avoid day shifts
+ * 
+ * IMPORTANT: This is ONLY for PostgreSQL date type columns (start_date, end_date)
+ * DO NOT use this for timestamptz columns (created_at, updated_at) - use fromUTC() instead
+ * 
+ * @param dateString - Date string from PostgreSQL date column (YYYY-MM-DD)
+ * @returns Date object representing the date in local timezone at noon
+ */
+export const parseDateColumn = (dateString: string): Date => {
+  if (!dateString) {
+    return new Date(NaN);
+  }
+  // Parse as local date at noon to avoid timezone conversion issues
+  // This ensures "2025-10-14" always represents Oct 14 in the user's timezone
+  // regardless of their timezone offset (UTC-8, UTC+1, UTC+5:30, etc.)
+  const [year, month, day] = dateString.split('-').map(Number);
+  if (isNaN(year) || isNaN(month) || isNaN(day)) {
+    return new Date(NaN);
+  }
+  return new Date(year, month - 1, day, 12, 0, 0);
+};
+
+/**
+ * Format a date for display from a date column (YYYY-MM-DD)
+ * Extracts just the date part without timezone conversion
+ * 
+ * IMPORTANT: This is ONLY for PostgreSQL date type columns (start_date, end_date)
+ * DO NOT use this for timestamptz columns - use toDateInputValue() instead
+ * 
+ * @param dateString - Date string from PostgreSQL date column (YYYY-MM-DD)
+ * @returns Date string in YYYY-MM-DD format for HTML date inputs
+ */
+export const formatDateColumnForInput = (dateString: string): string => {
+  if (!dateString) {
+    return '';
+  }
+  // PostgreSQL date columns return YYYY-MM-DD, use as-is
+  // Don't parse and reformat to avoid timezone issues
+  return dateString;
+};

@@ -1,21 +1,24 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { User, Mail, Phone, Building, Lock, Eye, EyeOff, ArrowLeft } from 'lucide-react';
+import { User, Mail, Phone, Lock, Eye, EyeOff, ArrowLeft } from 'lucide-react';
 import { AuthLayout } from './AuthLayout';
 import { Input } from '../webapp-ui/Input';
 import { Button } from '../webapp-ui/Button';
 import { PasswordStrength } from '../webapp-ui/PasswordStrength';
+import { CountryCodeSelector } from '../webapp-ui/CountryCodeSelector';
 import { useAuth } from '../../hooks/useAuth';
-import { validateEmail, validatePhone, validatePassword } from '../../utils/validation';
-import { sanitizeText, sanitizeEmail, sanitizePhone } from '../../utils/security';
+import { validateEmail, validatePassword, validatePhoneWithCountryCode } from '../../utils/validation';
+import { sanitizeText, sanitizeEmail } from '../../utils/security';
 import { SignupForm } from '../../types/auth';
+import { formatPhoneNumber } from '../../utils/countryCodes';
 
 export const SignupPage: React.FC = () => {
   const [form, setForm] = useState<SignupForm>({
     name: '',
     email: '',
-    phone: '',
-    propertyCount: 1,
+    phone: '', // Legacy field
+    phone_country_code: null,
+    phone_number: null,
     password: '',
     confirmPassword: ''
   });
@@ -42,14 +45,12 @@ export const SignupPage: React.FC = () => {
       newErrors.email = 'Please enter a valid email';
     }
 
-    if (!form.phone) {
-      newErrors.phone = 'Phone number is required';
-    } else if (!validatePhone(form.phone)) {
-      newErrors.phone = 'Please enter a valid phone number';
-    }
-
-    if (form.propertyCount < 1 || form.propertyCount > 15) {
-      newErrors.propertyCount = 'Property count must be between 1 and 15';
+    const phoneValidation = validatePhoneWithCountryCode(form.phone_country_code, form.phone_number);
+    if (!phoneValidation.isValid) {
+      newErrors.phone_number = phoneValidation.error || 'Please enter a valid phone number';
+      if (!form.phone_country_code) {
+        newErrors.phone_country_code = 'Country code is required';
+      }
     }
 
     if (!form.password) {
@@ -102,8 +103,7 @@ export const SignupPage: React.FC = () => {
       ...form,
       name: sanitizeText(form.name),
       email: sanitizeEmail(form.email),
-      phone: sanitizePhone(form.phone),
-      propertyCount: form.propertyCount // Numbers don't need sanitization
+      phone: formatPhoneNumber(form.phone_country_code, form.phone_number) || '' // Legacy field for backward compatibility
     };
     
     // Update form with sanitized data
@@ -125,7 +125,7 @@ export const SignupPage: React.FC = () => {
   };
 
   const handleChange = (field: keyof SignupForm) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
-    const value = field === 'propertyCount' ? parseInt(e.target.value) : e.target.value;
+    const value = e.target.value;
     setForm(prev => ({ ...prev, [field]: value }));
     
     if (field === 'password') {
@@ -178,45 +178,38 @@ export const SignupPage: React.FC = () => {
           placeholder="Enter your email"
         />
 
-        <Input
-          label="Phone Number"
-          type="tel"
-          value={form.phone}
-          onChange={handleChange('phone')}
-          error={errors.phone}
-          icon={<Phone size={18} />}
-          placeholder="+91 9876543210"
-        />
-
         <div className="space-y-2">
-          <label className="block text-sm font-medium text-gray-700">
-            Number of Properties
-          </label>
-          <div className="relative">
-            <Building size={18} className="absolute left-3 top-1/2 transform -translate-y-1/2 text-glass-muted" />
-            <select
-              value={form.propertyCount}
-              onChange={handleChange('propertyCount')}
-              className={`
-                w-full h-11 pl-10 pr-3 rounded-lg glass-input text-glass
-                transition-all duration-200
-                ${errors.propertyCount 
-                  ? 'border-red-400 focus:border-red-300' 
-                  : 'focus:border-white'
+          <label className="block text-sm font-medium text-gray-700">Phone Number</label>
+          <div className="grid grid-cols-[140px_1fr] gap-3 items-start">
+            <CountryCodeSelector
+              value={form.phone_country_code}
+              onChange={(code) => {
+                setForm(prev => ({ ...prev, phone_country_code: code }));
+                if (errors.phone_country_code) {
+                  setErrors(prev => ({ ...prev, phone_country_code: '' }));
                 }
-                focus:outline-none
-              `}
-            >
-              {[...Array(15)].map((_, i) => (
-                <option key={i + 1} value={i + 1}>
-                  {i + 1} {i === 0 ? 'Property' : 'Properties'}
-                </option>
-              ))}
-            </select>
+              }}
+              error={errors.phone_country_code}
+            />
+            <Input
+              label=""
+              type="tel"
+              value={form.phone_number?.toString() || ''}
+              onChange={(e) => {
+                const value = e.target.value.replace(/\D/g, ''); // Only digits
+                setForm(prev => ({
+                  ...prev,
+                  phone_number: value ? parseInt(value, 10) : null
+                }));
+                if (errors.phone_number) {
+                  setErrors(prev => ({ ...prev, phone_number: '' }));
+                }
+              }}
+              error={errors.phone_number}
+              icon={<Phone size={18} />}
+              placeholder="9876543210"
+            />
           </div>
-          {errors.propertyCount && (
-            <p className="text-sm text-red-300">{errors.propertyCount}</p>
-          )}
         </div>
 
         <div className="space-y-2">

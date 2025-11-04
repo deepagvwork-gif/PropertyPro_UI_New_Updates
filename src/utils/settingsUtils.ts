@@ -309,14 +309,43 @@ export const getDataExportRequests = async (userId: string): Promise<DataExportR
 export const updateUserProfile = async (userId: string, updates: {
   name?: string;
   email?: string;
-  phone?: string;
+  phone?: string; // Legacy field for backward compatibility
+  phone_country_code?: number | null;
+  phone_number?: number | null;
   profile_image_url?: string;
 }): Promise<any> => {
   try {
+    // Prepare update object with new phone fields
+    const dbUpdates: any = {
+      name: updates.name,
+      email: updates.email,
+      profile_image_url: updates.profile_image_url
+    };
+    
+    // Include legacy phone field if provided
+    if (updates.phone !== undefined) {
+      dbUpdates.phone = updates.phone;
+    }
+    
+    // Include new phone fields if provided
+    if (updates.phone_country_code !== undefined) {
+      dbUpdates.phone_country_code = updates.phone_country_code;
+    }
+    if (updates.phone_number !== undefined) {
+      dbUpdates.phone_number = updates.phone_number;
+    }
+    
+    // Remove undefined fields
+    Object.keys(dbUpdates).forEach(key => {
+      if (dbUpdates[key] === undefined) {
+        delete dbUpdates[key];
+      }
+    });
+
     // Update the custom users table
     const { data, error } = await supabase
       .from('users')
-      .update(updates)
+      .update(dbUpdates)
       .eq('id', userId)
       .select()
       .single();

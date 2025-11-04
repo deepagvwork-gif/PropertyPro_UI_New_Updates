@@ -1,4 +1,12 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import {
+  getCityStateFromPincode,
+  validateCityStateWithPincode,
+  getSuggestedCityFromPincode,
+  getSuggestedStateFromPincode,
+  validatePincodeFormat
+} from '../../utils/indianPincodeDatabase';
+import { fetchAddressFromPostalCode } from '../../utils/addressUtils';
 import { Link, useNavigate } from 'react-router-dom';
 import { 
   ArrowLeft, 
@@ -16,7 +24,9 @@ import {
   Calendar,
   Check,
   AlertTriangle,
-  Star
+  Star,
+  FileText,
+  ExternalLink
 } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { Input } from '../webapp-ui/Input';
@@ -24,7 +34,7 @@ import { NotificationBell } from '../ui/NotificationBell';
 import { Logo } from '../ui/Logo';
 import { useAuth } from '../../hooks/useAuth';
 import { supabase } from '../../lib/supabase';
-import { getCurrentUTC } from '../../utils/timezoneUtils';
+import { getCurrentUTC, parseDateColumn } from '../../utils/timezoneUtils';
 import { sanitizeText } from '../../utils/security';
 import { updatePropertyCountInSettings } from '../../utils/settingsUtils';
 import { checkPropertyLimit } from '../../utils/usageLimits';
@@ -43,11 +53,30 @@ import {
 } from '../../utils/propertyImages';
 import { HistoricalPaymentsWizard } from './HistoricalPaymentsWizard';
 import { generateLedgerEntriesForLease, allocatePaymentToLedger } from '../../utils/rentLedger';
+import { AddressInput } from '../address/AddressInput';
+import { StructuredAddress, validateStructuredAddress } from '../../utils/addressUtils';
+import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
+import { CountryCodeSelector } from '../webapp-ui/CountryCodeSelector';
+import { validatePhoneWithCountryCode } from '../../utils/validation';
+import { formatPhoneNumber } from '../../utils/countryCodes';
+import { getUserProfile } from '../../utils/settingsUtils';
 
 interface PropertyForm {
   // Basic Details
   name: string;
-  address: string;
+  address: string; // Legacy field - kept for backward compatibility
+  // New structured address fields
+  address_line1: string;
+  address_line2: string;
+  city: string;
+  state: string;
+  country: string;
+  postal_code: string;
+  latitude: number | null;
+  longitude: number | null;
+  formatted_address: string;
+  place_id: string;
+  
   propertyType: 'apartment' | 'co-working-space' | 'duplex' | 'independent-house' | 'office' | 'penthouse' | 'retail-space' | 'serviced-apartment' | 'shop' | 'studio-apartment' | 'villa' | '';
   bedrooms: number;
   bathrooms: number;
@@ -63,7 +92,9 @@ interface PropertyForm {
   
   // Tenant Details (optional)
   tenantName: string;
-  tenantPhone: string;
+  tenantPhone: string; // Legacy field
+  tenantPhoneCountryCode: number | null;
+  tenantPhoneNumber: number | null;
   tenantEmail: string;
   leaseStart: string;
   leaseEnd: string;
@@ -72,7 +103,17 @@ interface PropertyForm {
 
 const initialForm: PropertyForm = {
   name: '',
-  address: '',
+  address: '', // Legacy
+  address_line1: '',
+  address_line2: '',
+  city: '',
+  state: '',
+  country: 'India',
+  postal_code: '',
+  latitude: null,
+  longitude: null,
+  formatted_address: '',
+  place_id: '',
   propertyType: '',
   bedrooms: 1,
   bathrooms: 1,
@@ -84,7 +125,9 @@ const initialForm: PropertyForm = {
   securityDeposit: 0,
   maintenanceCharges: 0,
   tenantName: '',
-  tenantPhone: '',
+  tenantPhone: '', // Legacy field
+  tenantPhoneCountryCode: null,
+  tenantPhoneNumber: null,
   tenantEmail: '',
   leaseStart: '',
   leaseEnd: '',
@@ -102,6 +145,8 @@ export const AddProperty: React.FC = () => {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
   const [showUpgradePrompt, setShowUpgradePrompt] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [userProfile, setUserProfile] = useState<any>(null);
   const [upgradePromptData, setUpgradePromptData] = useState<{
     currentPlan: string;
     suggestedPlan?: string;
@@ -120,6 +165,35 @@ export const AddProperty: React.FC = () => {
     navigate('/auth/login');
   };
 
+  // Fetch user profile
+  useEffect(() => {
+    const fetchUserProfile = async () => {
+      if (user?.id) {
+        try {
+          const profile = await getUserProfile(user.id);
+          setUserProfile(profile);
+        } catch (error) {
+          console.warn('Error fetching user profile:', error);
+        }
+      }
+    };
+    fetchUserProfile();
+  }, [user?.id]);
+
+  // Close help dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (showHelp && !target.closest('.help-dropdown')) {
+        setShowHelp(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showHelp]);
+
   const steps = [
     { id: 1, title: 'Basic Details', description: 'Property information and amenities' },
     { id: 2, title: 'Financial Details', description: 'Rent and deposit information' },
@@ -131,7 +205,23 @@ export const AddProperty: React.FC = () => {
 
     if (step === 1) {
       if (!form.name.trim()) newErrors.name = 'Property name is required';
-      if (!form.address.trim()) newErrors.address = 'Address is required';
+      
+      // Validate structured address
+      const addressValidation = validateStructuredAddress({
+        address_line1: form.address_line1,
+        address_line2: form.address_line2,
+        city: form.city,
+        state: form.state,
+        country: form.country,
+        postal_code: form.postal_code,
+        latitude: form.latitude,
+        longitude: form.longitude
+      });
+      
+      if (!addressValidation.isValid) {
+        Object.assign(newErrors, addressValidation.errors);
+      }
+      
       if (!form.propertyType) newErrors.propertyType = 'Property type is required';
       if (!form.area || form.area <= 0) newErrors.area = 'Area must be greater than 0';
       if (form.area > 100000) newErrors.area = 'Area cannot exceed 100,000 sq ft';
@@ -150,7 +240,15 @@ export const AddProperty: React.FC = () => {
     }
 
     if (step === 3 && form.tenantName.trim()) {
-      if (!form.tenantPhone.trim()) newErrors.tenantPhone = 'Tenant phone is required when tenant name is provided';
+      if (form.tenantName.trim()) {
+        const phoneValidation = validatePhoneWithCountryCode(form.tenantPhoneCountryCode, form.tenantPhoneNumber);
+        if (!phoneValidation.isValid) {
+          newErrors.tenantPhoneNumber = phoneValidation.error || 'Tenant phone is required when tenant name is provided';
+          if (!form.tenantPhoneCountryCode) {
+            newErrors.tenantPhoneCountryCode = 'Country code is required';
+          }
+        }
+      }
       if (!form.tenantEmail.trim()) newErrors.tenantEmail = 'Tenant email is required when tenant name is provided';
       if (!form.leaseStart) newErrors.leaseStart = 'Lease start date is required when tenant name is provided';
       if (!form.leaseEnd) newErrors.leaseEnd = 'Lease end date is required when tenant name is provided';
@@ -200,7 +298,11 @@ export const AddProperty: React.FC = () => {
     const sanitizedForm = {
       ...form,
       name: sanitizeText(form.name),
-      address: sanitizeText(form.address),
+      address: sanitizeText(form.address), // Legacy field
+      address_line1: sanitizeText(form.address_line1),
+      address_line2: sanitizeText(form.address_line2),
+      city: sanitizeText(form.city),
+      state: sanitizeText(form.state),
       description: sanitizeText(form.description),
       tenantName: sanitizeText(form.tenantName),
       tenantPhone: sanitizeText(form.tenantPhone),
@@ -237,15 +339,27 @@ export const AddProperty: React.FC = () => {
         .insert({
           id: propertyId,
           owner_id: user?.id,
-          name: form.name,
-          address: form.address,
-          property_type: form.propertyType,
-          bedrooms: form.bedrooms,
-          bathrooms: form.bathrooms,
-          area: form.area,
-          description: form.description,
-          amenities: form.amenities.join(','),
-          status: form.tenantName.trim() ? 'occupied' : 'vacant',
+          name: sanitizedForm.name,
+          // Legacy address field for backward compatibility
+          address: sanitizedForm.formatted_address || `${sanitizedForm.address_line1}, ${sanitizedForm.city}, ${sanitizedForm.state} ${sanitizedForm.postal_code}`,
+          // New structured address fields
+          address_line1: sanitizedForm.address_line1,
+          address_line2: sanitizedForm.address_line2,
+          city: sanitizedForm.city,
+          state: sanitizedForm.state,
+          country: sanitizedForm.country,
+          postal_code: sanitizedForm.postal_code,
+          latitude: sanitizedForm.latitude,
+          longitude: sanitizedForm.longitude,
+          formatted_address: sanitizedForm.formatted_address,
+          place_id: sanitizedForm.place_id,
+          property_type: sanitizedForm.propertyType,
+          bedrooms: sanitizedForm.bedrooms,
+          bathrooms: sanitizedForm.bathrooms,
+          area: sanitizedForm.area,
+          description: sanitizedForm.description,
+          amenities: sanitizedForm.amenities.join(','),
+          status: sanitizedForm.tenantName.trim() ? 'occupied' : 'vacant',
           created_at: currentTime, // Local timezone timestamp
           updated_at: currentTime  // Local timezone timestamp
         })
@@ -333,7 +447,9 @@ export const AddProperty: React.FC = () => {
           .insert({
             id: tenantId,
             name: form.tenantName,
-            phone: form.tenantPhone,
+            phone: formatPhoneNumber(form.tenantPhoneCountryCode, form.tenantPhoneNumber) || form.tenantPhone || '', // Legacy field
+            phone_country_code: form.tenantPhoneCountryCode,
+            phone_number: form.tenantPhoneNumber,
             email: form.tenantEmail,
             current_property_id: propertyId,
           })
@@ -394,8 +510,8 @@ export const AddProperty: React.FC = () => {
             propertyId,
             tenantId,
             user?.id || '',
-            new Date(form.leaseStart),
-            form.leaseEnd ? new Date(form.leaseEnd) : null,
+            parseDateColumn(form.leaseStart),
+            form.leaseEnd ? parseDateColumn(form.leaseEnd) : null,
             form.rent
           );
           console.log('✅ Ledger entries generated successfully');
@@ -484,11 +600,165 @@ export const AddProperty: React.FC = () => {
     // For numeric fields, use the enhanced validation from the Input component
     // The Input component now handles sanitization and validation internally
     const finalValue = e.target.type === 'number' ? parseFloat(value) || 0 : value;
-    setForm(prev => ({ ...prev, [field]: finalValue }));
+    
+    // Handle postal code with auto-suggestion for city/state
+    if (field === 'postal_code') {
+      const postalCode = value.trim();
+      
+      // Update postal code (ensure it's a string)
+      setForm(prev => ({ ...prev, [field]: String(finalValue) }));
+      
+      // Clear previous postal code errors
+      if (errors.postal_code) {
+        setErrors(prev => ({ ...prev, postal_code: '' }));
+      }
+      
+      // Validate format and auto-suggest city/state if valid
+      if (postalCode.length === 6 && validatePincodeFormat(postalCode)) {
+        // Try API first, then local DB, then allow manual entry
+        (async () => {
+          let cityData: string | null = null;
+          let stateData: string | null = null;
+          
+          // Step 1: Try PostalPinCode API
+          try {
+            const apiResult = await fetchAddressFromPostalCode(postalCode);
+            if (apiResult && apiResult.city && apiResult.state) {
+              cityData = apiResult.city;
+              stateData = apiResult.state;
+              console.log('✅ PIN code found via API:', cityData, stateData);
+            }
+          } catch (error) {
+            console.log('⚠️ API lookup failed, trying local database...', error);
+          }
+          
+          // Step 2: Fallback to local database
+          if (!cityData || !stateData) {
+            const localData = getCityStateFromPincode(postalCode);
+            if (localData) {
+              cityData = localData.city;
+              stateData = localData.state;
+              console.log('✅ PIN code found in local database:', cityData, stateData);
+            }
+          }
+          
+          // Step 3: Update form with results
+          setForm(prev => ({
+            ...prev,
+            city: prev.city || cityData || '',
+            state: prev.state || stateData || ''
+          }));
+          
+          // Step 4: Clear any errors (silent fallback - allow manual entry)
+          setErrors(prev => {
+            const newErrors = { ...prev };
+            delete newErrors.postal_code;
+            return newErrors;
+          });
+        })();
+      } else if (postalCode.length === 6) {
+        // Invalid format
+        setErrors(prev => ({
+          ...prev,
+          postal_code: 'Invalid PIN code format. Must be 6 digits, first digit cannot be 0.'
+        }));
+      }
+    } else if (field === 'city' || field === 'state') {
+      // Validate city/state against postal code if postal code is present
+      setForm(prev => {
+        const updated = { ...prev, [field]: finalValue };
+        
+        // Validate against postal code if postal code exists
+        if (updated.postal_code && updated.postal_code.trim().length === 6 && validatePincodeFormat(updated.postal_code)) {
+          const isValid = validateCityStateWithPincode(
+            updated.postal_code,
+            updated.city || '',
+            updated.state || ''
+          );
+          
+          // Only show validation error if both city and state are entered
+          if (updated.city && updated.state && !isValid) {
+            setErrors(prevErrors => ({
+              ...prevErrors,
+              [field]: `The ${field} doesn't match the postal code. Please verify.`
+            }));
+          } else {
+            // Clear error if validation passes
+            setErrors(prevErrors => {
+              const newErrors = { ...prevErrors };
+              delete newErrors[field];
+              return newErrors;
+            });
+          }
+        }
+        
+        return updated;
+      });
+    } else {
+      // For all other fields, just update normally
+      // If it's an address field (address_line1, address_line2), clear place_id to indicate manual entry
+      if (field === 'address_line1' || field === 'address_line2') {
+        setForm(prev => ({ 
+          ...prev, 
+          [field]: finalValue,
+          place_id: '', // Clear place_id to indicate manual entry (not from Google)
+          formatted_address: '' // Clear formatted_address so search bar doesn't update
+        }));
+      } else {
+        setForm(prev => ({ ...prev, [field]: finalValue }));
+      }
+    }
+    
+    // Clear error for this field
     if (errors[field]) {
       setErrors(prev => ({ ...prev, [field]: '' }));
     }
   };
+
+  // Memoize address onChange to prevent re-initialization of Google Maps autocomplete
+  // This is ONLY called when address is selected from Google search bar
+  // Manual field changes go through handleChange, not this callback
+  const handleAddressChange = useCallback((address: Partial<StructuredAddress>) => {
+    console.log('Address onChange received from Google search:', address);
+    
+    // Check if this is a clear action (all fields empty)
+    const isClear = !address.address_line1 && 
+                   !address.address_line2 && 
+                   !address.city && 
+                   !address.formatted_address;
+    
+    // Auto-fill property name from address (only if not clearing)
+    setForm(prev => {
+      let autoPropertyName = prev.name;
+      
+      if (isClear) {
+        // Clear property name if it was auto-filled from address
+        // Only clear if it matches the last address establishment name
+        autoPropertyName = '';
+      } else if (!prev.name || prev.name.trim() === '') {
+        if (address.establishment_name && address.establishment_name.trim()) {
+          // Use the establishment name (from place.name)
+          autoPropertyName = address.establishment_name;
+          console.log('Setting property name from establishment_name:', autoPropertyName);
+        }
+      }
+      
+      return {
+        ...prev,
+        name: autoPropertyName,
+        address_line1: address.address_line1 || '',
+        address_line2: address.address_line2 || '',
+        city: address.city || '',
+        state: address.state || '',
+        country: address.country || 'India',
+        postal_code: address.postal_code || '',
+        latitude: address.latitude || null,
+        longitude: address.longitude || null,
+        formatted_address: address.formatted_address || '',
+        place_id: address.place_id || '' // This marks it as coming from Google
+      };
+    });
+  }, []);
 
   // Handle lease start date change and auto-calculate end date
   const handleLeaseStartChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -712,11 +982,82 @@ export const AddProperty: React.FC = () => {
               <NotificationBell />
 
               <div className="flex items-center gap-2">
-                <span className="text-glass hidden sm:block whitespace-nowrap">{user?.name}</span>
+                <span className="text-glass hidden sm:block whitespace-nowrap">{userProfile?.name || user?.name}</span>
                 <div className="flex items-center gap-2">
-                  <Button variant="ghost" size="sm" className="p-2">
-                    <HelpCircle size={16} />
-                  </Button>
+                  <div className="relative help-dropdown">
+                    <Button 
+                      variant="ghost" 
+                      size="sm" 
+                      className="p-2"
+                      onClick={() => setShowHelp(!showHelp)}
+                    >
+                      <HelpCircle size={16} />
+                    </Button>
+                    
+                    {showHelp && (
+                      <div className="absolute right-0 top-12 w-64 glass-card rounded-xl p-4 z-50 shadow-lg">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="font-semibold text-glass">Help & Support</h3>
+                          <button
+                            onClick={() => setShowHelp(false)}
+                            className="p-1 hover:bg-white hover:bg-opacity-20 rounded transition-colors"
+                          >
+                            <X size={16} className="text-glass-muted" />
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('User Guide coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <FileText size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">User Guide</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Contact Support: support@propertypro.com');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Mail size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Contact Support</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('FAQ coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <HelpCircle size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">FAQ</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Video Tutorials coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <ExternalLink size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Video Tutorials</span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -728,6 +1069,11 @@ export const AddProperty: React.FC = () => {
                 </div>
               </div>
             </div>
+          </div>
+          
+          {/* Second Row: Compact Period Selector */}
+          <div className="border-t border-white border-opacity-10 py-3">
+            <CompactPeriodSelector />
           </div>
         </div>
       </header>
@@ -791,6 +1137,25 @@ export const AddProperty: React.FC = () => {
             <div className="space-y-6">
               <h2 className="text-xl font-semibold text-glass mb-4">Basic Property Details</h2>
               
+              {/* Address Search - Simple single-line search bar */}
+              <AddressInput
+                value={{
+                  address_line1: form.address_line1,
+                  address_line2: form.address_line2,
+                  city: form.city,
+                  state: form.state,
+                  country: form.country,
+                  postal_code: form.postal_code,
+                  latitude: form.latitude,
+                  longitude: form.longitude,
+                  formatted_address: form.formatted_address,
+                  place_id: form.place_id
+                }}
+                onChange={handleAddressChange}
+                errors={errors}
+              />
+
+              {/* Property Name and Type */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <Input
                   label="Property Name"
@@ -799,7 +1164,7 @@ export const AddProperty: React.FC = () => {
                   onChange={handleChange('name')}
                   error={errors.name}
                   icon={<Home size={18} />}
-                  placeholder="e.g., Green Valley Apartment"
+                  placeholder="e.g., Paragon Venkatadri Apartments"
                 />
 
                 <div className="space-y-2">
@@ -830,15 +1195,72 @@ export const AddProperty: React.FC = () => {
                 </div>
               </div>
 
-              <Input
-                label="Address"
-                type="text"
-                value={form.address}
-                onChange={handleChange('address')}
-                error={errors.address}
-                icon={<MapPin size={18} />}
-                placeholder="Complete address with city and state"
-              />
+              {/* Address Fields - All editable */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <Input
+                  label="Address Line 1"
+                  type="text"
+                  value={form.address_line1}
+                  onChange={handleChange('address_line1')}
+                  error={errors.address_line1}
+                  icon={<MapPin size={18} />}
+                  placeholder="e.g., Block B, Street No. 1, Rajendra Colony"
+                />
+
+                <Input
+                  label="Address Line 2"
+                  type="text"
+                  value={form.address_line2}
+                  onChange={handleChange('address_line2')}
+                  error={errors.address_line2}
+                  placeholder="e.g., Barkatpura, Kachiguda"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                <Input
+                  label="Postal Code"
+                  type="text"
+                  value={form.postal_code}
+                  onChange={handleChange('postal_code')}
+                  error={errors.postal_code}
+                  placeholder="e.g., 500027"
+                  maxLength={6}
+                />
+
+                <Input
+                  label="City"
+                  type="text"
+                  value={form.city}
+                  onChange={handleChange('city')}
+                  error={errors.city}
+                  placeholder={form.postal_code && getSuggestedCityFromPincode(form.postal_code) 
+                    ? `Suggested: ${getSuggestedCityFromPincode(form.postal_code)}` 
+                    : "e.g., Hyderabad"}
+                />
+
+                <Input
+                  label="State"
+                  type="text"
+                  value={form.state}
+                  onChange={handleChange('state')}
+                  error={errors.state}
+                  placeholder={form.postal_code && getSuggestedStateFromPincode(form.postal_code) 
+                    ? `Suggested: ${getSuggestedStateFromPincode(form.postal_code)}` 
+                    : "e.g., Telangana"}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <Input
+                  label="Country"
+                  type="text"
+                  value={form.country}
+                  onChange={handleChange('country')}
+                  error={errors.country}
+                  placeholder="e.g., India"
+                />
+              </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                 <Input
@@ -1116,15 +1538,44 @@ export const AddProperty: React.FC = () => {
               {form.tenantName.trim() && (
                 <>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <Input
-                      label="Tenant Phone"
-                      type="tel"
-                      value={form.tenantPhone}
-                      onChange={handleChange('tenantPhone')}
-                      error={errors.tenantPhone}
-                      icon={<Phone size={18} />}
-                      placeholder="+91 9876543210"
-                    />
+                    <div className="space-y-2">
+                      <label className="block text-sm font-medium text-glass">Tenant Phone</label>
+                      <div className="grid grid-cols-[140px_1fr] gap-3 items-start">
+                        <CountryCodeSelector
+                          value={form.tenantPhoneCountryCode}
+                          onChange={(code) => {
+                            setForm(prev => ({ 
+                              ...prev, 
+                              tenantPhoneCountryCode: code,
+                              tenantPhone: formatPhoneNumber(code, prev.tenantPhoneNumber) || '' // Legacy field
+                            }));
+                            if (errors.tenantPhoneCountryCode) {
+                              setErrors(prev => ({ ...prev, tenantPhoneCountryCode: '' }));
+                            }
+                          }}
+                          error={errors.tenantPhoneCountryCode}
+                        />
+                        <Input
+                          label=""
+                          type="tel"
+                          value={form.tenantPhoneNumber?.toString() || ''}
+                          onChange={(e) => {
+                            const value = e.target.value.replace(/\D/g, ''); // Only digits
+                            setForm(prev => ({
+                              ...prev,
+                              tenantPhoneNumber: value ? parseInt(value, 10) : null,
+                              tenantPhone: formatPhoneNumber(prev.tenantPhoneCountryCode, value ? parseInt(value, 10) : null) || '' // Legacy field
+                            }));
+                            if (errors.tenantPhoneNumber) {
+                              setErrors(prev => ({ ...prev, tenantPhoneNumber: '' }));
+                            }
+                          }}
+                          error={errors.tenantPhoneNumber}
+                          icon={<Phone size={18} />}
+                          placeholder="9876543210"
+                        />
+                      </div>
+                    </div>
 
                     <Input
                       label="Tenant Email"
@@ -1212,7 +1663,7 @@ export const AddProperty: React.FC = () => {
                       <div className="bg-green-50 border border-green-200 rounded-lg p-3 flex items-start gap-2">
                         <Check className="w-5 h-5 text-green-600 flex-shrink-0 mt-0.5" />
                         <p className="text-sm text-green-600">
-                          Lease period: {new Date(form.leaseStart).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })} to {new Date(form.leaseEnd).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
+                          Lease period: {parseDateColumn(form.leaseStart).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })} to {parseDateColumn(form.leaseEnd).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
                         </p>
                       </div>
                     )}
@@ -1342,19 +1793,21 @@ export const AddProperty: React.FC = () => {
       {/* Historical Payment Wizard Modal */}
       {showHistoricalPaymentWizard && createdLeaseId && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4 overflow-y-auto">
-          <div className="glass-card rounded-2xl p-8 max-w-4xl w-full my-8">
-            <HistoricalPaymentsWizard
-              leaseStartDate={form.leaseStart}
-              leaseEndDate={form.leaseEnd}
-              monthlyRent={form.rent}
-              onComplete={(payments) => {
-                handleSubmitHistoricalPayments(payments);
-              }}
-              onSkip={() => {
-                setShowHistoricalPaymentWizard(false);
-                navigate('/properties');
-              }}
-            />
+          <div className="glass-card rounded-2xl p-8 max-w-4xl w-full my-8 max-h-[90vh] overflow-hidden flex flex-col">
+            <div className="flex-1 overflow-y-auto pr-2">
+              <HistoricalPaymentsWizard
+                leaseStartDate={form.leaseStart}
+                leaseEndDate={form.leaseEnd}
+                monthlyRent={form.rent}
+                onComplete={(payments) => {
+                  handleSubmitHistoricalPayments(payments);
+                }}
+                onSkip={() => {
+                  setShowHistoricalPaymentWizard(false);
+                  navigate('/properties');
+                }}
+              />
+            </div>
           </div>
         </div>
       )}

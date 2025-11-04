@@ -21,7 +21,9 @@ import {
   BarChart3,
   FileText,
   Crown,
-  Zap
+  Zap,
+  ExternalLink,
+  X
 } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { Input } from '../webapp-ui/Input';
@@ -30,12 +32,15 @@ import { PasswordStrength } from '../webapp-ui/PasswordStrength';
 import { Logo } from '../ui/Logo';
 import { useAuth } from '../../hooks/useAuth';
 // import { formatDateDDMMYYYY } from '../../utils/timezoneUtils';
-import { validateEmail, validatePhone, validatePassword } from '../../utils/validation';
-import { sanitizeText, sanitizeEmail, sanitizePhone } from '../../utils/security';
+import { validateEmail, validatePassword, validatePhoneWithCountryCode } from '../../utils/validation';
+import { sanitizeText, sanitizeEmail } from '../../utils/security';
+import { CountryCodeSelector } from '../webapp-ui/CountryCodeSelector';
+import { formatPhoneNumber } from '../../utils/countryCodes';
 import { ErrorAuditTest } from '../test/ErrorAuditTest';
 import { canAccessTesting } from '../../utils/adminUtils';
 import { TelegramLinking } from './TelegramLinking';
 import { purgeUserData } from '../../utils/accountDeletion';
+import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
 import { 
   getUserSettings, 
   createUserSettings, 
@@ -58,7 +63,9 @@ import {
 interface ProfileForm {
   name: string;
   email: string;
-  phone: string;
+  phone: string; // Legacy field
+  phone_country_code: number | null;
+  phone_number: number | null;
   propertyCount: number;
 }
 
@@ -89,7 +96,9 @@ export const SettingsPage: React.FC = () => {
   const [profileForm, setProfileForm] = useState<ProfileForm>({
     name: '',
     email: '',
-    phone: '',
+    phone: '', // Legacy field
+    phone_country_code: null,
+    phone_number: null,
     propertyCount: 0
   });
   const [passwordForm, setPasswordForm] = useState<PasswordForm>({
@@ -114,6 +123,8 @@ export const SettingsPage: React.FC = () => {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [userProfile, setUserProfile] = useState<any>(null);
   
   
   // Subscription plan change state
@@ -260,7 +271,9 @@ export const SettingsPage: React.FC = () => {
             ...prev,
             name: profile.name || '',
             email: profile.email || '',
-            phone: profile.phone || ''
+            phone: formatPhoneNumber(profile.phone_country_code, profile.phone_number) || profile.phone || '', // Legacy field
+            phone_country_code: profile.phone_country_code || null,
+            phone_number: profile.phone_number || null
           }));
         }
 
@@ -291,6 +304,35 @@ export const SettingsPage: React.FC = () => {
     navigate('/auth/login');
   };
 
+  // Fetch user profile
+  useEffect(() => {
+    const fetchUserProfile = async () => {
+      if (user?.id) {
+        try {
+          const profile = await getUserProfile(user.id);
+          setUserProfile(profile);
+        } catch (error) {
+          console.warn('Error fetching user profile:', error);
+        }
+      }
+    };
+    fetchUserProfile();
+  }, [user?.id]);
+
+  // Close help dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      if (showHelp && !target.closest('.help-dropdown')) {
+        setShowHelp(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showHelp]);
+
   const sections = [
     { id: 'profile', name: 'Profile Information', icon: User },
     { id: 'security', name: 'Password & Security', icon: Shield },
@@ -315,10 +357,12 @@ export const SettingsPage: React.FC = () => {
       newErrors.email = 'Please enter a valid email';
     }
 
-    if (!profileForm.phone) {
-      newErrors.phone = 'Phone is required';
-    } else if (!validatePhone(profileForm.phone)) {
-      newErrors.phone = 'Please enter a valid phone number';
+    const phoneValidation = validatePhoneWithCountryCode(profileForm.phone_country_code, profileForm.phone_number);
+    if (!phoneValidation.isValid) {
+      newErrors.phone_number = phoneValidation.error || 'Please enter a valid phone number';
+      if (!profileForm.phone_country_code) {
+        newErrors.phone_country_code = 'Country code is required';
+      }
     }
 
     // Property count is auto-fetched and read-only, no validation needed
@@ -360,7 +404,7 @@ export const SettingsPage: React.FC = () => {
       ...profileForm,
       name: sanitizeText(profileForm.name),
       email: sanitizeEmail(profileForm.email),
-      phone: sanitizePhone(profileForm.phone),
+      phone: formatPhoneNumber(profileForm.phone_country_code, profileForm.phone_number) || '', // Legacy field
       propertyCount: profileForm.propertyCount // Numbers don't need sanitization
     };
     
@@ -375,7 +419,9 @@ export const SettingsPage: React.FC = () => {
       const profileResult = await updateUserProfile(user.id, {
         name: sanitizedForm.name,
         email: sanitizedForm.email,
-        phone: sanitizedForm.phone
+        phone: sanitizedForm.phone, // Legacy field for backward compatibility
+        phone_country_code: profileForm.phone_country_code,
+        phone_number: profileForm.phone_number
       });
 
       if (!profileResult) {
@@ -624,11 +670,82 @@ export const SettingsPage: React.FC = () => {
               <NotificationBell />
 
               <div className="flex items-center gap-2">
-                <span className="text-glass hidden sm:block whitespace-nowrap">{user?.name}</span>
+                <span className="text-glass hidden sm:block whitespace-nowrap">{userProfile?.name || user?.name}</span>
                 <div className="flex items-center gap-2">
-                  <Button variant="ghost" size="sm" className="p-2">
-                    <HelpCircle size={16} />
-                  </Button>
+                  <div className="relative help-dropdown">
+                    <Button 
+                      variant="ghost" 
+                      size="sm" 
+                      className="p-2"
+                      onClick={() => setShowHelp(!showHelp)}
+                    >
+                      <HelpCircle size={16} />
+                    </Button>
+                    
+                    {showHelp && (
+                      <div className="absolute right-0 top-12 w-64 glass-card rounded-xl p-4 z-50 shadow-lg">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="font-semibold text-glass">Help & Support</h3>
+                          <button
+                            onClick={() => setShowHelp(false)}
+                            className="p-1 hover:bg-white hover:bg-opacity-20 rounded transition-colors"
+                          >
+                            <X size={16} className="text-glass-muted" />
+                          </button>
+                        </div>
+                        <div className="space-y-1">
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('User Guide coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <FileText size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">User Guide</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Contact Support: support@propertypro.com');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <Mail size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Contact Support</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('FAQ coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <HelpCircle size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">FAQ</span>
+                            </div>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              setShowHelp(false);
+                              alert('Video Tutorials coming soon!');
+                            }}
+                            className="w-full text-left p-3 glass rounded-lg hover:bg-white hover:bg-opacity-10 transition-colors flex items-center gap-3"
+                          >
+                            <div className="flex items-center gap-2">
+                              <ExternalLink size={16} className="text-glass-muted" />
+                              <span className="text-sm font-medium text-glass">Video Tutorials</span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <Button
                     variant="ghost"
                     size="sm"
@@ -640,6 +757,11 @@ export const SettingsPage: React.FC = () => {
                 </div>
               </div>
             </div>
+          </div>
+          
+          {/* Second Row: Compact Period Selector */}
+          <div className="border-t border-white border-opacity-10 py-3">
+            <CompactPeriodSelector />
           </div>
         </div>
       </header>
@@ -713,15 +835,39 @@ export const SettingsPage: React.FC = () => {
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <Input
-                      label="Phone Number"
-                      type="tel"
-                      value={profileForm.phone}
-                      onChange={handleProfileChange('phone')}
-                      error={errors.phone}
-                      icon={<Phone size={18} />}
-                      placeholder="+91 9876543210"
-                    />
+                    <div className="space-y-2">
+                      <label className="block text-sm font-medium text-glass">Phone Number</label>
+                      <div className="grid grid-cols-[140px_1fr] gap-3 items-start">
+                        <CountryCodeSelector
+                          value={profileForm.phone_country_code}
+                          onChange={(code) => {
+                            setProfileForm(prev => ({ ...prev, phone_country_code: code }));
+                            if (errors.phone_country_code) {
+                              setErrors(prev => ({ ...prev, phone_country_code: '' }));
+                            }
+                          }}
+                          error={errors.phone_country_code}
+                        />
+                        <Input
+                          label=""
+                          type="tel"
+                          value={profileForm.phone_number?.toString() || ''}
+                          onChange={(e) => {
+                            const value = e.target.value.replace(/\D/g, ''); // Only digits
+                            setProfileForm(prev => ({
+                              ...prev,
+                              phone_number: value ? parseInt(value, 10) : null
+                            }));
+                            if (errors.phone_number) {
+                              setErrors(prev => ({ ...prev, phone_number: '' }));
+                            }
+                          }}
+                          error={errors.phone_number}
+                          icon={<Phone size={18} />}
+                          placeholder="9876543210"
+                        />
+                      </div>
+                    </div>
 
                     <div className="space-y-2">
                       <label className="block text-sm font-medium text-glass">

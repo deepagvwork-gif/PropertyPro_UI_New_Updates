@@ -23,9 +23,12 @@ import {
 } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
 import { Input } from '../webapp-ui/Input';
+import { CountryCodeSelector } from '../webapp-ui/CountryCodeSelector';
 import { Logo } from '../ui/Logo';
 import { useAuth } from '../../hooks/useAuth';
 import { formatDateDDMMYYYY } from '../../utils/timezoneUtils';
+import { validatePhoneWithCountryCode } from '../../utils/validation';
+import { formatPhoneNumber } from '../../utils/countryCodes';
 
 interface OnboardingData {
   // Property Basics
@@ -44,7 +47,9 @@ interface OnboardingData {
   
   // Tenant Information
   tenantName: string;
-  tenantPhone: string;
+  tenantPhone: string; // Legacy field
+  tenantPhoneCountryCode: number | null;
+  tenantPhoneNumber: number | null;
   tenantEmail: string;
   leaseStartDate: string;
   leaseEndDate: string;
@@ -67,7 +72,9 @@ const initialData: OnboardingData = {
   maintenanceCharges: 0,
   moveInDate: '',
   tenantName: '',
-  tenantPhone: '',
+  tenantPhone: '', // Legacy field
+  tenantPhoneCountryCode: null,
+  tenantPhoneNumber: null,
   tenantEmail: '',
   leaseStartDate: '',
   leaseEndDate: '',
@@ -112,7 +119,13 @@ export const OnboardingWizard: React.FC = () => {
 
     if (step === 3) {
       if (!data.tenantName.trim()) newErrors.tenantName = 'Tenant name is required';
-      if (!data.tenantPhone.trim()) newErrors.tenantPhone = 'Tenant phone is required';
+      const phoneValidation = validatePhoneWithCountryCode(data.tenantPhoneCountryCode, data.tenantPhoneNumber);
+      if (!phoneValidation.isValid) {
+        newErrors.tenantPhoneNumber = phoneValidation.error || 'Tenant phone is required';
+        if (!data.tenantPhoneCountryCode) {
+          newErrors.tenantPhoneCountryCode = 'Country code is required';
+        }
+      }
       if (!data.tenantEmail.trim()) newErrors.tenantEmail = 'Tenant email is required';
       if (!data.leaseStartDate) newErrors.leaseStartDate = 'Lease start date is required';
       if (!data.leaseEndDate) newErrors.leaseEndDate = 'Lease end date is required';
@@ -495,15 +508,40 @@ export const OnboardingWizard: React.FC = () => {
                 />
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  <Input
-                    label="Tenant Phone"
-                    type="tel"
-                    value={data.tenantPhone}
-                    onChange={handleChange('tenantPhone')}
-                    error={errors.tenantPhone}
-                    icon={<Phone size={18} />}
-                    placeholder="+91 9876543210"
-                  />
+                  <div className="space-y-2">
+                    <label className="block text-sm font-medium text-glass">Tenant Phone</label>
+                    <div className="grid grid-cols-[140px_1fr] gap-3 items-start">
+                      <CountryCodeSelector
+                        value={data.tenantPhoneCountryCode}
+                        onChange={(code) => {
+                          setData(prev => ({ ...prev, tenantPhoneCountryCode: code }));
+                          if (errors.tenantPhoneCountryCode) {
+                            setErrors(prev => ({ ...prev, tenantPhoneCountryCode: '' }));
+                          }
+                        }}
+                        error={errors.tenantPhoneCountryCode}
+                      />
+                      <Input
+                        label=""
+                        type="tel"
+                        value={data.tenantPhoneNumber?.toString() || ''}
+                        onChange={(e) => {
+                          const value = e.target.value.replace(/\D/g, ''); // Only digits
+                          setData(prev => ({ 
+                            ...prev, 
+                            tenantPhoneNumber: value ? parseInt(value, 10) : null,
+                            tenantPhone: formatPhoneNumber(prev.tenantPhoneCountryCode, value ? parseInt(value, 10) : null) || '' // Legacy field
+                          }));
+                          if (errors.tenantPhoneNumber) {
+                            setErrors(prev => ({ ...prev, tenantPhoneNumber: '' }));
+                          }
+                        }}
+                        error={errors.tenantPhoneNumber}
+                        icon={<Phone size={18} />}
+                        placeholder="9876543210"
+                      />
+                    </div>
+                  </div>
 
                   <Input
                     label="Tenant Email"

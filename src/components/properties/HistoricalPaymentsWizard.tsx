@@ -150,9 +150,9 @@ export const HistoricalPaymentsWizard: React.FC<HistoricalPaymentsWizardProps> =
   const paidCount = periods.filter(p => p.isPaid).length;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 flex flex-col h-full">
       {/* Header */}
-      <div className="glass-card rounded-xl p-6">
+      <div className="glass-card rounded-xl p-6 flex-shrink-0">
         <div className="flex items-start gap-3 mb-4">
           <div className="w-10 h-10 glass rounded-lg flex items-center justify-center">
             <Calendar className="w-5 h-5 text-green-800" />
@@ -185,7 +185,7 @@ export const HistoricalPaymentsWizard: React.FC<HistoricalPaymentsWizardProps> =
       </div>
 
       {/* Bulk Actions */}
-      <div className="flex justify-between items-center">
+      <div className="flex justify-between items-center flex-shrink-0">
         <button
           onClick={toggleAll}
           className="flex items-center gap-2 px-4 py-2 glass-card hover:bg-white hover:bg-opacity-10 rounded-lg transition-colors"
@@ -208,8 +208,8 @@ export const HistoricalPaymentsWizard: React.FC<HistoricalPaymentsWizardProps> =
       </div>
 
       {/* Periods List */}
-      <div className="glass-card rounded-xl p-6">
-        <div className="space-y-2 max-h-96 overflow-y-auto">
+      <div className="glass-card rounded-xl p-6 flex-1 min-h-0 flex flex-col">
+        <div className="space-y-2 flex-1 overflow-y-auto pr-2" style={{ maxHeight: '500px' }}>
           {periods.map((period) => (
             <div
               key={period.period}
@@ -253,7 +253,7 @@ export const HistoricalPaymentsWizard: React.FC<HistoricalPaymentsWizardProps> =
       </div>
 
       {/* Info Box */}
-      <div className="glass rounded-lg p-4 border-l-4 border-blue-500">
+      <div className="glass rounded-lg p-4 border-l-4 border-blue-500 flex-shrink-0">
         <div className="flex items-start gap-3">
           <AlertCircle className="w-5 h-5 text-blue-600 mt-0.5" />
           <div className="text-sm text-glass">
@@ -268,7 +268,7 @@ export const HistoricalPaymentsWizard: React.FC<HistoricalPaymentsWizardProps> =
       </div>
 
       {/* Action Buttons */}
-      <div className="flex justify-between pt-4">
+      <div className="flex justify-between pt-4 flex-shrink-0">
         <Button variant="outline" onClick={onSkip}>
           Skip for Now
         </Button>

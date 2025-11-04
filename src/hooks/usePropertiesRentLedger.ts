@@ -52,11 +52,59 @@ export function usePropertiesRentLedger(
         console.log('[usePropertiesRentLedger] Fetching for userId:', userId);
         console.log('[usePropertiesRentLedger] Filter date (period_start <):', filterDateStr);
 
-        // Query ALL ledger entries for this owner up to the selected period
+        // First, get all properties for this owner
+        const { data: ownerProperties, error: propsError } = await supabase
+          .from('properties')
+          .select('id')
+          .eq('owner_id', userId);
+
+        if (propsError) {
+          console.error('[usePropertiesRentLedger] Error fetching properties:', propsError);
+          throw propsError;
+        }
+
+        const propertyIds = ownerProperties?.map(p => p.id) || [];
+
+        if (propertyIds.length === 0) {
+          if (mounted) {
+            setPropertiesStatus([]);
+            setError(null);
+            setLoading(false);
+          }
+          return;
+        }
+
+        // Then get all active lease IDs for these properties
+        const { data: activeLeases, error: leasesError } = await supabase
+          .from('leases')
+          .select('id')
+          .eq('is_active', true)
+          .in('property_id', propertyIds);
+
+        if (leasesError) {
+          console.error('[usePropertiesRentLedger] Error fetching active leases:', leasesError);
+          throw leasesError;
+        }
+
+        const activeLeaseIds = activeLeases?.map(l => l.id) || [];
+
+        // If no active leases, return empty array
+        if (activeLeaseIds.length === 0) {
+          if (mounted) {
+            setPropertiesStatus([]);
+            setError(null);
+            setLoading(false);
+          }
+          return;
+        }
+
+        // Query ledger entries for this owner up to the selected period
+        // Only include entries from ACTIVE leases (is_active = true)
         const { data, error: queryError } = await supabase
           .from('rent_ledger')
           .select('*')
           .eq('owner_id', userId)
+          .in('lease_id', activeLeaseIds)  // Only include active leases
           .lt('period_start', filterDateStr)  // period_start < selected date (rent in arrears)
           .order('property_id, period_start', { ascending: true });
 

@@ -1,5 +1,7 @@
+import { parseDateColumn } from './timezoneUtils';
+
 export interface LeaseStatus {
-  status: 'active' | 'expiring_today' | 'expiring_soon' | 'expired';
+  status: 'active' | 'expiring_today' | 'expiring_soon' | 'expired' | 'inactive';
   message: string;
   daysRemaining: number;
   priority: number;
@@ -18,7 +20,8 @@ export const calculateLeaseStatus = (
   leaseEndDate: string,
   currentDate: Date = new Date()
 ): LeaseStatus => {
-  const endDate = new Date(leaseEndDate);
+  // Use timezone-safe parsing to avoid day shifts in different timezones
+  const endDate = parseDateColumn(leaseEndDate);
   const today = new Date(currentDate);
   
   // Set time to start of day for accurate comparison
@@ -79,6 +82,8 @@ export const getLeaseStatusColor = (status: string): string => {
       return 'text-orange-700 bg-orange-100 border-orange-200';
     case 'active':
       return 'text-green-700 bg-green-100 border-green-200';
+    case 'inactive':
+      return 'text-gray-700 bg-gray-200 border-gray-300';
     default:
       return 'text-gray-600 bg-gray-100 border-gray-200';
   }
@@ -97,6 +102,8 @@ export const getLeaseStatusIcon = (status: string): string => {
       return '⏰';
     case 'active':
       return '✅';
+    case 'inactive':
+      return '🔒';
     default:
       return '📅';
   }

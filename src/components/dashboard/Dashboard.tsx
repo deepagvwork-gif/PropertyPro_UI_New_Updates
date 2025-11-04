@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../hooks/useAuth';
 import { supabase } from '../../lib/supabase';
 import { calculateRentStatus, PropertyWithLease, Payment as RentPayment } from '../../utils/rentCalculations';
-import { getRecentActivityTime } from '../../utils/timezoneUtils';
+import { getRecentActivityTime, parseDateColumn } from '../../utils/timezoneUtils';
 import { calculateLeaseStatus, getLeaseStatusColor, getLeaseStatusIcon } from '../../utils/leaseStatus';
 import { ImageWithFallback } from '../ui/ImageWithFallback';
 import { NotificationBell } from '../ui/NotificationBell';
@@ -15,12 +15,12 @@ import { usePropertiesRentLedger } from '../../hooks/usePropertiesRentLedger';
 import { useRentLedger } from '../../hooks/useRentLedger';
 import { CompactPeriodSelector } from '../common/CompactPeriodSelector';
 import { exportRentSummary } from '../../utils/csvExport';
+import { getPeriodUnderConsideration, getLeasesForPeriod, getLatestLeaseForPeriod, isCurrentPeriod } from '../../utils/periodLeaseUtils';
 import {
   LogOut, 
   HelpCircle, 
   Plus, 
   IndianRupee, 
-  CheckCircle, 
   AlertTriangle,
   Calendar,
   Upload,
@@ -39,12 +39,12 @@ import {
   Wrench,
   MessageSquare,
   DollarSign,
-  Folder,
   Download,
 } from 'lucide-react';
 import { Button } from '../webapp-ui/Button';
-import { formatFileSize } from '../../utils/propertyImages';
 import { getUserSubscription, getUserProfile, type UserSubscription } from '../../utils/settingsUtils';
+import { StorageUsageCard } from './StorageUsageCard';
+import { CollectionStatusCard } from './CollectionStatusCard';
 
 // Property interface removed as it's not used in this component
 
@@ -452,7 +452,7 @@ export const Dashboard: React.FC = () => {
 
               // Add lease expiry reminders
               if (activeLease.end_date) {
-                const endDate = new Date(activeLease.end_date);
+                const endDate = parseDateColumn(activeLease.end_date);
                 const daysUntilExpiry = Math.ceil((endDate.getTime() - new Date().getTime()) / (1000 * 60 * 60 * 24));
                 
                 if (daysUntilExpiry <= 30 && daysUntilExpiry > 0) {
@@ -690,25 +690,23 @@ export const Dashboard: React.FC = () => {
     window.location.href = '/auth/login';
   };
 
-  // Helper function to determine payment status using accumulated rent status
+  // Helper function to determine payment status using ONLY ledger status
+  // IMPORTANT: Only use ledgerStatus - no fallback to accumulatedStatus (same as PropertyList)
   const getPaymentStatus = (propertyId: string, activeLease: any) => {
-    if (!activeLease) return 'pending';
+    if (!activeLease) return 'paid'; // No lease = no payment status
     
-    // Try ledger first, fallback to accumulated status
+    // Use ONLY ledgerStatus - same logic as PropertyList
     const ledgerStatus = ledgerStatusMap.get(propertyId);
-    const accumulatedStatus = getPropertyStatus(propertyId);
     
-    if (!ledgerStatus && !accumulatedStatus) return 'pending';
+    if (!ledgerStatus) {
+      // If no ledgerStatus, return 'paid' (not 'pending') to avoid false positives
+      // This matches PropertyList behavior where payment status is only set when ledgerStatus exists
+      return 'paid';
+    }
     
-    // Use ledger data if available, otherwise use accumulated status
-    const overdueAmt = ledgerStatus?.overdueAmount || accumulatedStatus?.overdueAmount || 0;
-    const pendingAmt = ledgerStatus?.pendingAmount || accumulatedStatus?.pendingAmount || 0;
-    const accumulatedAmt = ledgerStatus?.accumulatedAmount || accumulatedStatus?.accumulatedAmount || 0;
-    
-    // Determine status based on amounts
-    if (overdueAmt > 0) return 'overdue';
-    if (pendingAmt > 0) return 'pending';
-    if (accumulatedAmt > 0) return 'pending'; // Has some due amount
+    // Determine status based on ledger amounts ONLY
+    if (ledgerStatus.overdueAmount > 0) return 'overdue';
+    if (ledgerStatus.pendingAmount > 0 || ledgerStatus.totalBalance > 0) return 'pending';
     return 'paid';
   };
 
@@ -722,49 +720,92 @@ export const Dashboard: React.FC = () => {
     payment_type: payment.payment_type
   }));
 
+  // Calculate period under consideration (selectedPeriod - 1 month)
+  const periodUnderConsideration = React.useMemo(() => {
+    return getPeriodUnderConsideration(selectedPeriod);
+  }, [selectedPeriod]);
+
   // Use real data from Supabase only (no mock fallback)
   // Memoize properties to recompute when accumulated rent data changes
   const properties = React.useMemo(() => {
     // Don't wait for rent loading - show properties immediately with available data
     return supabaseProperties.map(prop => {
+      // Get all leases active during period under consideration
+      const leasesForPeriod = prop.leases && prop.leases.length > 0 
+        ? getLeasesForPeriod(prop.leases, periodUnderConsideration.year, periodUnderConsideration.month)
+        : [];
+      
+      // Get latest lease for rent calculation (if multiple leases, use latest)
+      const latestLease = leasesForPeriod.length > 0 
+        ? leasesForPeriod[0] // Already sorted with newest first
+        : null;
+      
+      // Get active lease for payment status calculation (always use is_active = true)
       const activeLease = prop.leases && prop.leases.length > 0 ?
         (prop.leases.find(lease => lease.is_active) || null) : null;
-      const tenant = activeLease?.tenants || null;
       
-      // Calculate lease status
-      const leaseStatus = activeLease?.end_date ? 
-        calculateLeaseStatus(activeLease.end_date) : 
-        { status: 'active', message: 'No Lease', daysRemaining: 0, priority: 1 };
+      // Build tenant names: active tenants first, then inactive (separated by comma)
+      const tenantNames: string[] = [];
+      leasesForPeriod.forEach(lease => {
+        if (lease.tenants?.name) {
+          const tenantName = lease.is_active 
+            ? lease.tenants.name 
+            : `${lease.tenants.name} (inactive)`;
+          tenantNames.push(tenantName);
+        }
+      });
+      const tenantDisplay = tenantNames.length > 0 ? tenantNames.join(', ') : 'Vacant';
+      
+      // Calculate lease status for latest lease (or active lease if no period leases)
+      const displayLease = latestLease || activeLease;
+      const leaseStatus = displayLease?.end_date ? 
+        calculateLeaseStatus(displayLease.end_date) : 
+        { status: 'active' as const, message: 'No Lease', daysRemaining: 0, priority: 1 };
+      
+      // If lease is inactive, override status
+      if (latestLease && !latestLease.is_active) {
+        leaseStatus.status = 'inactive';
+        leaseStatus.message = 'Lease Inactive: Ended';
+        leaseStatus.priority = 2;
+      }
 
       // Try to get status from ledger first, fallback to calculations
       const ledgerStatus = ledgerStatusMap.get(prop.id);
       const accumulatedStatus = getPropertyStatus ? getPropertyStatus(prop.id) : null;
       
-      // Prefer ledger data over calculations
+      // IMPORTANT: Use ONLY ledgerStatus for pending/overdue amounts (same logic as PropertyList)
+      // This ensures correct proration logic is used
       const accumulatedDue = ledgerStatus?.totalBalance || accumulatedStatus?.accumulatedAmount || 0;
       const monthlyDue = accumulatedStatus?.currentMonthAmount || 0;
-      const overdueAmount = ledgerStatus?.overdueAmount || accumulatedStatus?.overdueAmount || 0;
-      const pendingAmount = ledgerStatus?.pendingAmount || accumulatedStatus?.pendingAmount || 0;
+      // ONLY use ledgerStatus for pending/overdue - no fallback to accumulatedStatus
+      const overdueAmount = ledgerStatus?.overdueAmount || 0;
+      const pendingAmount = ledgerStatus?.pendingAmount || 0;
       
-      // Determine payment status from ledger or accumulated data
+      // Determine payment status from ledger data ONLY (same logic as PropertyList)
+      // IMPORTANT: Only use ledgerStatus - no fallback to accumulatedStatus for payment status
+      // PropertyList only sets payment status when ledgerStatus exists (line 272)
       let paymentStatusValue: 'paid' | 'pending' | 'overdue' = 'paid';
-      if (ledgerStatus || accumulatedStatus) {
-        if (overdueAmount > 0) {
+      
+      // Only calculate payment status if there's an ACTIVE lease (same as PropertyList)
+      if (activeLease && prop.status === 'occupied' && ledgerStatus) {
+        // Use ONLY ledgerStatus - same logic as PropertyList line 275-276
+        if (ledgerStatus.overdueAmount > 0) {
           paymentStatusValue = 'overdue';
-        } else if (pendingAmount > 0 || accumulatedDue > 0) {
+        } else if (ledgerStatus.pendingAmount > 0 || ledgerStatus.totalBalance > 0) {
           paymentStatusValue = 'pending';
+        } else {
+          paymentStatusValue = 'paid';
         }
-      } else if (activeLease) {
-        // Fallback to old logic if neither ledger nor accumulated status available
-        paymentStatusValue = getPaymentStatus(prop.id, activeLease) as 'paid' | 'pending' | 'overdue';
       }
+      // If no ledgerStatus or no active lease, default to 'paid' (not 'pending')
+      // This matches PropertyList behavior where payment status is null/undefined when no ledgerStatus
 
       return {
         id: prop.id,
         name: prop.name || 'Unnamed Property',
         address: prop.address || 'Address not available',
-        rent: activeLease?.monthly_rent || 0,
-        tenant: tenant?.name || 'Vacant',
+        rent: latestLease?.monthly_rent || activeLease?.monthly_rent || 0, // Use latest lease rent, fallback to active
+        tenant: tenantDisplay, // Show all tenants with inactive markers
         status: (prop.status as 'occupied' | 'vacant' | 'maintenance') || 'vacant',
         paymentStatus: paymentStatusValue,
         leaseStatus: leaseStatus,
@@ -772,7 +813,7 @@ export const Dashboard: React.FC = () => {
           prop.property_images.find((img: any) => img.is_primary)?.image_url || 
           prop.property_images[0]?.image_url || 
           '/placeholder-property.jpg' : '/placeholder-property.jpg',
-        dueDate: activeLease?.end_date || 'No lease',
+        dueDate: displayLease?.end_date || 'No lease',
         leases: prop.leases, // Keep leases data for overdue calculation
         dueAmount: accumulatedDue, // Accumulated due amount
         accumulatedDue: accumulatedDue, // Accumulated due amount
@@ -781,28 +822,69 @@ export const Dashboard: React.FC = () => {
         pendingAmount: pendingAmount // Pending amount (within grace period or future)
       };
     });
-  }, [supabaseProperties, rentLoading, getPropertyStatus, ledgerStatusMap]);
+  }, [supabaseProperties, rentLoading, getPropertyStatus, ledgerStatusMap, periodUnderConsideration]);
 
 
   const totalProperties = properties.length;
-  const monthlyRent = supabaseProperties.reduce((sum, prop) => {
-    const activeLease = prop.leases?.find(lease => lease.is_active);
-    return sum + (activeLease?.monthly_rent || 0);
-  }, 0);
   
-  // Aggregate totals from ledger data (prioritize ledger over calculated)
+  // Calculate properties created this month (only for current period)
+  // Only counts active properties (supabaseProperties already filtered to active='Y')
+  const propertiesCreatedThisMonth = React.useMemo(() => {
+    if (!isCurrentPeriod(selectedPeriod)) {
+      return 0;
+    }
+    
+    const now = new Date();
+    const currentMonth = now.getMonth();
+    const currentYear = now.getFullYear();
+    
+    // supabaseProperties is already filtered to only active properties (via .eq('active', 'Y') in query at line 229)
+    // All properties in supabaseProperties are guaranteed to be active, so we can safely count them
+    // We just need to filter by creation date
+    return supabaseProperties.filter(prop => {
+      // Check if created this month
+      if (!prop.created_at) return false;
+      const createdDate = new Date(prop.created_at);
+      return createdDate.getMonth() === currentMonth && createdDate.getFullYear() === currentYear;
+    }).length;
+  }, [supabaseProperties, selectedPeriod]);
+  
+  // Calculate monthly rent based on period under consideration
+  // If 2 leases exist for same property in period, use latest lease rent
+  // Else use single lease rent that was active during that period
+  const monthlyRent = React.useMemo(() => {
+    return supabaseProperties.reduce((sum, prop) => {
+      const leasesForPeriod = prop.leases && prop.leases.length > 0 
+        ? getLeasesForPeriod(prop.leases, periodUnderConsideration.year, periodUnderConsideration.month)
+        : [];
+      
+      if (leasesForPeriod.length > 0) {
+        // Use latest lease rent (already sorted with newest first)
+        const latestLease = leasesForPeriod[0];
+        return sum + (latestLease.monthly_rent || 0);
+      }
+      
+      // Fallback to active lease if no leases found for period
+      const activeLease = prop.leases?.find(lease => lease.is_active);
+      return sum + (activeLease?.monthly_rent || 0);
+    }, 0);
+  }, [supabaseProperties, periodUnderConsideration]);
+  
+  // Aggregate totals from ledger data ONLY (use same logic as PropertyList)
+  // IMPORTANT: Only use ledgerStatus for accurate proration - do NOT fallback to accumulatedStatus
   let totalOverdueAmount = 0;
   let totalPendingAmount = 0;
   let totalAccumulatedAmount = 0;
   let paidPropertiesCount = 0;
   
   properties.forEach(prop => {
+    // ONLY use ledgerStatus - same logic as PropertyList
     const ledgerStatus = ledgerStatusMap.get(prop.id);
-    const accumulatedStatus = getPropertyStatus(prop.id);
     
-    const overdueAmt = ledgerStatus?.overdueAmount || accumulatedStatus?.overdueAmount || 0;
-    const pendingAmt = ledgerStatus?.pendingAmount || accumulatedStatus?.pendingAmount || 0;
-    const accumulatedAmt = ledgerStatus?.totalBalance || accumulatedStatus?.accumulatedAmount || 0;
+    // Use ONLY ledger data (no fallback to accumulatedStatus for pending/overdue)
+    const overdueAmt = ledgerStatus?.overdueAmount || 0;
+    const pendingAmt = ledgerStatus?.pendingAmount || 0;
+    const accumulatedAmt = ledgerStatus?.totalBalance || 0;
     
     totalOverdueAmount += overdueAmt;
     totalPendingAmount += pendingAmt;
@@ -845,11 +927,49 @@ export const Dashboard: React.FC = () => {
       const prevEndDay = String(prevPeriodEnd.getDate()).padStart(2, '0');
       const prevEndStr = `${prevEndYear}-${prevEndMonth}-${prevEndDay}`;
       
-      // Fetch ledger entries for the previous month only
+      // First, get all active lease IDs for this owner
+      const { data: ownerProperties, error: propsError } = await supabase
+        .from('properties')
+        .select('id')
+        .eq('owner_id', user.id);
+
+      if (propsError) {
+        console.error('Error fetching properties:', propsError);
+        return;
+      }
+
+      const propertyIds = ownerProperties?.map(p => p.id) || [];
+      if (propertyIds.length === 0) {
+        setImmediatePastPending(0);
+        setImmediatePastOverdue(0);
+        return;
+      }
+
+      // Get active lease IDs
+      const { data: activeLeases, error: leasesError } = await supabase
+        .from('leases')
+        .select('id')
+        .eq('is_active', true)
+        .in('property_id', propertyIds);
+
+      if (leasesError) {
+        console.error('Error fetching active leases:', leasesError);
+        return;
+      }
+
+      const activeLeaseIds = activeLeases?.map(l => l.id) || [];
+      if (activeLeaseIds.length === 0) {
+        setImmediatePastPending(0);
+        setImmediatePastOverdue(0);
+        return;
+      }
+
+      // Fetch ledger entries for the previous month only from ACTIVE leases
       const { data, error } = await supabase
         .from('rent_ledger')
         .select('balance, period_end')
         .eq('owner_id', user.id)
+        .in('lease_id', activeLeaseIds)  // Only include active leases
         .gte('period_start', prevStartStr)
         .lte('period_start', prevEndStr);
       
@@ -1077,6 +1197,12 @@ export const Dashboard: React.FC = () => {
             variant="outline"
             size="sm"
             onClick={() => {
+              // Check if rent summary is available
+              if (!rentSummary) {
+                console.warn('Rent summary not available yet. Please wait for data to load.');
+                return;
+              }
+              
               // Prepare properties data for export
               const propertiesData = supabaseProperties.map(prop => {
                 const activeLease = prop.leases?.find((l: any) => l.is_active);
@@ -1085,7 +1211,7 @@ export const Dashboard: React.FC = () => {
                   id: prop.id,
                   name: prop.name,
                   address: prop.address,
-                  status: activeLease ? 'occupied' : 'vacant',
+                  status: (activeLease ? 'occupied' : 'vacant') as 'occupied' | 'vacant',
                   accumulatedDue: rentStatus?.accumulatedAmount || 0,
                   monthlyDue: rentStatus?.currentMonthAmount || 0,
                   paymentStatus: rentStatus?.status || undefined
@@ -1110,7 +1236,11 @@ export const Dashboard: React.FC = () => {
             </div>
             <h3 className="text-sm font-medium text-glass-muted mb-1">Total Properties</h3>
             <p className="text-2xl font-bold text-glass">{totalProperties}</p>
-            <p className="text-sm text-green-700 mt-2">+1 this month</p>
+            {isCurrentPeriod(selectedPeriod) && propertiesCreatedThisMonth > 0 && (
+              <p className="text-sm text-green-700 mt-2">
+                +{propertiesCreatedThisMonth} {propertiesCreatedThisMonth === 1 ? 'property' : 'properties'} this month
+              </p>
+            )}
           </div>
 
           <div className="glass-card rounded-xl p-6 glow">
@@ -1125,16 +1255,10 @@ export const Dashboard: React.FC = () => {
             <p className="text-sm text-green-700 mt-2">Expected</p>
           </div>
 
-          <div className="glass-card rounded-xl p-6 glow">
-            <div className="flex items-center justify-between mb-4">
-              <div className="w-12 h-12 glass rounded-lg flex items-center justify-center">
-                <CheckCircle className="w-6 h-6 text-green-800" />
-              </div>
-            </div>
-            <h3 className="text-sm font-medium text-glass-muted mb-1">Collection Status</h3>
-            <p className="text-2xl font-bold text-glass">{paidProperties}/{totalProperties}</p>
-            <p className="text-sm text-green-700 mt-2">Properties paid</p>
-          </div>
+          <CollectionStatusCard
+            paid={paidProperties}
+            total={totalProperties}
+          />
 
           <div className="glass-card rounded-xl p-6 glow">
             <div className="flex items-center justify-between mb-4">
@@ -1143,13 +1267,8 @@ export const Dashboard: React.FC = () => {
               </div>
             </div>
             <h3 className="text-sm font-medium text-glass-muted mb-1">Pending Amount</h3>
-            <p className="text-2xl font-bold text-orange-600">₹{immediatePastPending.toLocaleString()}</p>
-            <p className="text-sm text-orange-600 mt-2">{(() => {
-              const prevMonth = selectedPeriod.month === 0 ? 11 : selectedPeriod.month - 1;
-              const prevYear = selectedPeriod.month === 0 ? selectedPeriod.year - 1 : selectedPeriod.year;
-              const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-              return `${monthNames[prevMonth]}-${String(prevYear).slice(2)}`;
-            })()}</p>
+            <p className="text-2xl font-bold text-orange-600">₹{pendingAmount.toLocaleString()}</p>
+            <p className="text-sm text-orange-600 mt-2">All periods</p>
           </div>
 
           <div className="glass-card rounded-xl p-6 glow">
@@ -1176,22 +1295,16 @@ export const Dashboard: React.FC = () => {
             </div>
           </div>
 
-          <div className="glass-card rounded-xl p-6 glow">
-            <div className="flex items-center justify-between mb-4">
-              <div className="w-12 h-12 glass rounded-lg flex items-center justify-center">
-                <Folder className="w-6 h-6 text-green-800" />
-              </div>
-            </div>
-            <h3 className="text-sm font-medium text-glass-muted mb-1">Total Storage Used</h3>
-            <p className="text-2xl font-bold text-glass">{formatFileSize(totalStorageBytes)}</p>
-            <p className="text-sm text-green-700 mt-2">
-              of {userSubscription?.plan?.storage_limit_mb === -1 
-                ? 'Unlimited' 
-                : userSubscription?.plan?.storage_limit_mb != null 
-                  ? formatFileSize(userSubscription.plan.storage_limit_mb * 1024 * 1024)
-                  : '—'}
-            </p>
-          </div>
+          <StorageUsageCard
+            used={totalStorageBytes}
+            total={
+              userSubscription?.plan?.storage_limit_mb === -1
+                ? -1 // Unlimited
+                : userSubscription?.plan?.storage_limit_mb != null
+                  ? userSubscription.plan.storage_limit_mb * 1024 * 1024
+                  : 0
+            }
+          />
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
@@ -1259,7 +1372,7 @@ export const Dashboard: React.FC = () => {
                             )}
                           </div>
                         )}
-                        {property.leaseStatus && property.leaseStatus.status !== 'active' && (
+                        {property.leaseStatus && (
                           <span className={`px-2 py-1 rounded-full text-xs font-medium border ${getLeaseStatusColor(property.leaseStatus.status)}`}>
                             {getLeaseStatusIcon(property.leaseStatus.status)} {property.leaseStatus.message}
                           </span>

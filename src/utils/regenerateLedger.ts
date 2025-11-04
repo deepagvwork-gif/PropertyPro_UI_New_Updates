@@ -1,5 +1,6 @@
 import { supabase } from '../lib/supabase';
 import { generateLedgerEntriesForLease, allocatePaymentToLedger } from './rentLedger';
+import { parseDateColumn } from './timezoneUtils';
 
 /**
  * Regenerate rent ledger for all leases and re-apply all payments
@@ -37,8 +38,8 @@ export async function regenerateAllLedgers(ownerId: string) {
         lease.property_id,
         lease.tenant_id,
         ownerId,
-        new Date(lease.start_date),
-        lease.end_date ? new Date(lease.end_date) : null,
+        parseDateColumn(lease.start_date),
+        lease.end_date ? parseDateColumn(lease.end_date) : null,
         lease.monthly_rent
       );
     }
